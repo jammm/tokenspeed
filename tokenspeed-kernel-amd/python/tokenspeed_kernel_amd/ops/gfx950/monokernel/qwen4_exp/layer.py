@@ -320,12 +320,6 @@ def _select_chunks(plan):
 
 
 @gluon.constexpr_function
-def _score_pages(plan):
-    """Pages a Q3 task stages (``QsaDims.score_pages``)."""
-    return plan.plan.dims.score_pages
-
-
-@gluon.constexpr_function
 def _merge_tasks(plan):
     """Q6's tasks a row (``QsaDims.merge_tasks``)."""
     return plan.plan.dims.merge_tasks
@@ -610,25 +604,13 @@ def _prologue(mb, weights, cache, PLAN: gl.constexpr):
 
 @gluon.jit
 def _attention_stages(mb, cache, PLAN: gl.constexpr):
-    """Q3-Q6, one row per task, on the operands of that row."""
+    """Q3 (a run of the launch's blocks per task), then Q4-Q6, one row per
+    task, on the operands of that row."""
     G: gl.constexpr = schedule.grid(PLAN)
     CHAIN: gl.constexpr = schedule.chain(PLAN)
-    # Q3 runs a task per group of up to SCORE_ROWS rows of a request.
-    GROUPS: gl.constexpr = (CHAIN + qsa.SCORE_ROWS - 1) // qsa.SCORE_ROWS
-    first, rounds = schedule.stage_rounds(PLAN, "q3")
-    for i in range(rounds):
-        group = (first + i * G) // qsa.SCORE_TASKS
-        tok = group % GROUPS * qsa.SCORE_ROWS
-        row = group // GROUPS * CHAIN + tok
-        qsa.score_stage(
-            mb.row(row),
-            (first + i * G) % qsa.SCORE_TASKS,
-            tok,
-            cache.row(row, CHAIN),
-            CHAIN,
-            _score_pages(PLAN),
-            "q3",
-        )
+    task, active = schedule.stage_task(PLAN, "q3")
+    if active:
+        qsa.score_stage(mb, task, cache, "q3")
     task, active = schedule.stage_task(PLAN, "q4")
     if active:
         row, chunk, _ = schedule.row_task(PLAN, task, _select_chunks(PLAN))
