@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -39,6 +40,7 @@ if current_platform().is_amd:
         launch_gluon_qsa_sparse_attention_decode_gfx950,
         launch_gluon_qsa_sparse_attention_gfx950,
         launch_gluon_qsa_sparse_attention_prefill_gfx950,
+        qsa_score_group_max_shape,
     )
 
     # Smallest FP32 score bytes of one streamed chunk. The selection runs one
@@ -277,7 +279,20 @@ if current_platform().is_amd:
     ) -> torch.Tensor:
         # GFX950 has no programmatic dependent launch.
         del enable_pdl
-        return launch_gluon_qsa_block_scores_gfx950(
+        # Long score rows also get their group maxima, which the selection
+        # below reads instead of most scores. They ride on the returned
+        # tensor with the counts they cover: the selection uses them only
+        # for that very tensor and those counts, so the scores must not be
+        # edited in between (or the attribute dropped).
+        shape = qsa_score_group_max_shape(
+            query.shape[0], page_table.shape[1] * page_size
+        )
+        group_max = (
+            None
+            if shape is None or query.shape[0] == 0
+            else torch.empty(shape, dtype=torch.float32, device=query.device)
+        )
+        scores = launch_gluon_qsa_block_scores_gfx950(
             query,
             key_cache,
             page_table,
@@ -285,7 +300,14 @@ if current_platform().is_amd:
             complete_blocks,
             page_size=page_size,
             queries_per_request=queries_per_request,
+            group_max=group_max,
+            # A prefill's score width follows its context, and with it
+            # whether maxima are stored: startup compiles both kinds.
+            warm_variants=is_warming_up(),
         )
+        if group_max is not None:
+            scores.qsa_group_max = (group_max, complete_blocks)
+        return scores
 
     @register_kernel(
         "attention",
@@ -312,7 +334,14 @@ if current_platform().is_amd:
     ) -> torch.Tensor:
         # GFX950 selection uses per-CTA scratch and has no PDL dependency wait.
         del enable_pdl
-        return launch_gluon_qsa_block_topk_select_gfx950(logits, topk, lengths=lengths)
+        group_max, counts = getattr(logits, "qsa_group_max", (None, None))
+        return launch_gluon_qsa_block_topk_select_gfx950(
+            logits,
+            topk,
+            lengths=lengths,
+            group_max=group_max if counts is lengths else None,
+            warm_variants=is_warming_up(),
+        )
 
     @register_kernel(
         "attention",
@@ -360,6 +389,7 @@ if current_platform().is_amd:
             page_size=page_size,
             block_topk=block_topk,
             max_partial_bytes=max(max_partial_bytes, _STREAM_CHUNK_BYTES),
+            warm_variants=is_warming_up(),
         )
 
     __all__ = [

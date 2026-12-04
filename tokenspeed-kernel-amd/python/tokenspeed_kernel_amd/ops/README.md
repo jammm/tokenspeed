@@ -2757,6 +2757,19 @@ increasing order rather than by score.
     never stored) to keep the wait counts static, and a tile's scores are
     stored one iteration late with masked buffer stores, because gfx950
     counts stores and loads on one counter.
+  - With a `group_max` destination (`qsa_score_group_max_shape`: score
+    widths above 32768 columns), requests with more than 32768 blocks to
+    score also get, per row, the maximum of each 16 consecutive scores below
+    the row's `complete_blocks`, which the selection of such rows reads
+    instead of the scores (below). A warp's share of a tile holds whole
+    groups, so the maxima reduce within the wave; a chunk's (four tiles')
+    maxima wait in LDS and are stored after its last tile, ahead of the next
+    chunk's slot loads. They fill parts of cache lines, and such a store
+    issued between two key copies holds the later copy's wait until its line
+    is fetched: stored per tile they cost 6-18 us of a 110-140 us launch,
+    deferred 2-3 us. Shorter requests skip them on a runtime branch, so
+    short contexts in a long-context graph pay nothing (11.9 vs 11.9 us at
+    64 x 4 rows of 100 blocks).
   - Keys are gathered with 64-bit pointers (the compressed cache may exceed
     2 GiB) from 32-bit slot ids; key rows must be 16-byte aligned. Page ids,
     request ids and complete-block counts accept int32 or int64. Query and
@@ -2826,6 +2839,47 @@ increasing order rather than by score.
   batches' rows are also bounded by the KV pool (64 requests: 29k columns),
   and one program per row fills more of the GPU (512 rows: two chunks a row
   measured 8% slower).
+- Selection from group maxima. A row's program reads the row twice at the
+  rate one CU keeps in flight, whatever the batch: 42 us a call at 512k
+  tokens (rows of 128k scores, 8 verify requests) and 87 us at 1M (6
+  requests) in the decode profile, against 11 us at 400 tokens. With the
+  score kernel's `group_max` (the registered scores attach it to the tensor
+  they return, with the counts it covers; the registered selection uses it
+  for that tensor and those counts only), rows longer than 32768 columns
+  replace steps 1 and 2 (`_list_group_candidates`):
+  a. the histogram of step 1 over the row's group maxima (1/16 of the row)
+     gives the bucket of the `topk`-th largest maximum;
+  b. the maxima at or above the bucket's edge are compacted, with their
+     group ids, into the list;
+  c. one LDS histogram of the next eight bits of the listed maxima in that
+     bucket tightens the bound (19 bits below the sign): at least `topk`
+     groups, hence `topk` scores, are at or above it. The groups at or above
+     it (512 plus ties) move to the group histogram's storage;
+  d. each lane loads one such group's 16 scores, and those at or above the
+     bound are compacted into the list, in column order.
+  Steps 3 and 4 follow unchanged, so the ids, their order and the ties are
+  those of the selection without the maxima: any list holding every score
+  at or above the `topk`-th largest gives the same result. A list overflow
+  (more than 4032 groups or candidates, more than 1984 tightened groups) or
+  a `topk`-th maximum in the last bucket takes the recovery over the whole
+  row. Per row, 2 x 32 KB of maxima and about 32 KB of scores at 512k tokens
+  instead of 2 x 512 KB. On dumped decode scores the tightened bound leaves
+  861-1815 candidates at 128k-1M tokens (the bucket edge alone up to 3400,
+  and groups of 32 overflow the list). Selection alone, events: 32 rows of
+  128k scores 47 -> 24 us, 24 rows of 260k 80 -> 27.5 us, 8 rows (chunked
+  before) 28 -> 25 us; scores plus selection in a replayed graph: 512k x 8
+  requests x 4 rows 105 -> 88 us, 512k x 16 x 4 185 -> 165 us, 1M x 6 x 4
+  192 -> 146 us, 512k x 4 x 4 58 -> 53 us; one-row drafts 79 -> 79 us (512k
+  x 8) and 133 -> 135 us (1M x 6); rows up to 32768 scores and short
+  contexts unchanged. With group maxima the chunk passes are not launched
+  (they remain for callers of the launcher without maxima).
+  The streamed selection passes each row chunk's maxima along too (8192
+  prefill rows: 4.73 -> 3.64 ms at 512k tokens, 8.76 -> 6.63 ms at 1M).
+  Whether maxima are used follows the score width, which for a prefill is
+  its context, and startup only runs short ones: under startup warmup
+  (`warm_variants`) each launcher also compiles, without launching, its
+  kernels with and without maxima and, for batches of up to 16 rows, the
+  chunk passes, so the first long context compiles nothing while serving.
 - `launch_gluon_qsa_block_topk_stream_gfx950` (the `qsa_block_topk_stream`
   registration) scores and selects row chunks whose FP32 scores fit
   `max_partial_bytes`, reusing one scratch buffer, so it selects exactly what
