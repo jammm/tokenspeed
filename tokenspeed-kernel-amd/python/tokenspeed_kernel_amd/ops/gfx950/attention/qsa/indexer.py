@@ -767,6 +767,44 @@ def _select_full_rows(
 
 
 @gluon.jit
+def _select_listed_row(
+    out_row,
+    row_desc,
+    n_cols,
+    hist_smem,
+    TOPK: gl.constexpr,
+    LIST_VEC: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    # Steps 3 and 4 of gluon_qsa_block_topk_select_gfx950 for a row of at
+    # most 64 * num_warps * LIST_VEC columns, held whole in registers in
+    # column order: every finite score is a candidate. Returns the selected
+    # count.
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, LIST_VEC], [64, 1], [num_warps, 1], [1, 0]
+    )
+    lane = gl.arange(0, 64 * num_warps, layout=gl.SliceLayout(1, layout))
+    cols = (
+        lane[:, None] * LIST_VEC
+        + gl.arange(0, LIST_VEC, layout=gl.SliceLayout(0, layout))[None, :]
+    )
+    values = _chunk_scores(row_desc, 0, cols, n_cols)
+    keys = _select_key(values)
+    live = values >= _FP32_LOWEST
+    # At most TOPK columns: every finite score is selected (no live key is
+    # the all-ones threshold, which only a NaN maps to).
+    prefix = gl.to_tensor(0xFFFFFFFF).to(gl.uint32)
+    shift = gl.to_tensor(0).to(gl.uint32)
+    remaining = gl.to_tensor(0)
+    if n_cols > TOPK:
+        prefix, shift, remaining = _radix_digits(hist_smem, keys, live, TOPK, num_warps)
+    above, equal = _write_selected(
+        out_row, cols, keys >> shift, live, prefix, remaining, 0, 0, num_warps
+    )
+    return above + gl.minimum(equal, remaining)
+
+
+@gluon.jit
 def _list_row_candidates(
     row_desc,
     n_cols,
@@ -1178,44 +1216,116 @@ def gluon_qsa_block_topk_select_gfx950(
     hist_smem = gl.allocate_shared_memory(gl.int32, [HIST_SIZE], smem_layout)
     list_scores = gl.allocate_shared_memory(gl.int32, [CAP], smem_layout)
     list_cols = gl.allocate_shared_memory(gl.int32, [CAP], smem_layout)
-    hist_smem.store(
-        gl.zeros(
-            [HIST_SIZE],
-            gl.int32,
-            gl.BlockedLayout([HIST_SIZE // THREADS], [64], [num_warps], [0]),
-        )
-    )
     group_hist = hist_smem.slice(0, BINS)
 
-    if SCORE_GROUP > 0:
-        if n_cols > group_min_cols:
-            # The launcher checks 16-byte aligned rows of group maxima.
-            gmax_ptr = gl.multiple_of(group_max + row.to(gl.int64) * stride_g_n, 16)
-            listed = _list_group_candidates(
-                row_desc,
-                cdna4.buffer.make_buffer_descriptor(
-                    gmax_ptr, gl.cdiv(n_cols, SCORE_GROUP) * 4
-                ),
-                n_cols,
-                hist_smem,
-                list_scores,
-                list_cols,
-                TOPK,
-                SCORE_GROUP,
-                BINS,
-                LIST_CAP,
-                LIST_VEC,
-                num_warps,
+    if n_cols <= LIST_CAP:
+        # A row that fits the list is its own candidate list: steps 3 and 4
+        # run on the scores as loaded, with no histogram of group maxima and
+        # no compaction.
+        hist_smem.slice(GROUP_REGION, 4 * 256).store(
+            gl.zeros(
+                [4 * 256],
+                gl.int32,
+                gl.BlockedLayout([4 * 256 // THREADS], [64], [num_warps], [0]),
             )
-            if listed > LIST_CAP:
-                # The recovery's histograms held the group maxima's digits.
-                gl.barrier()
-                hist_smem.slice(GROUP_REGION + 4 * 256, 4 * 256).store(
-                    gl.zeros(
-                        [4 * 256],
-                        gl.int32,
-                        gl.BlockedLayout([4 * 256 // THREADS], [64], [num_warps], [0]),
+        )
+        gl.barrier()
+        selected = _select_listed_row(
+            out_row,
+            row_desc,
+            n_cols,
+            hist_smem.slice(GROUP_REGION, 4 * 256),
+            TOPK,
+            LIST_VEC,
+            num_warps,
+        )
+    else:
+        hist_smem.store(
+            gl.zeros(
+                [HIST_SIZE],
+                gl.int32,
+                gl.BlockedLayout([HIST_SIZE // THREADS], [64], [num_warps], [0]),
+            )
+        )
+        if SCORE_GROUP > 0:
+            if n_cols > group_min_cols:
+                # The launcher checks 16-byte aligned rows of group maxima.
+                gmax_ptr = gl.multiple_of(group_max + row.to(gl.int64) * stride_g_n, 16)
+                listed = _list_group_candidates(
+                    row_desc,
+                    cdna4.buffer.make_buffer_descriptor(
+                        gmax_ptr, gl.cdiv(n_cols, SCORE_GROUP) * 4
+                    ),
+                    n_cols,
+                    hist_smem,
+                    list_scores,
+                    list_cols,
+                    TOPK,
+                    SCORE_GROUP,
+                    BINS,
+                    LIST_CAP,
+                    LIST_VEC,
+                    num_warps,
+                )
+                if listed > LIST_CAP:
+                    # The recovery's histograms held the group maxima's digits.
+                    gl.barrier()
+                    hist_smem.slice(GROUP_REGION + 4 * 256, 4 * 256).store(
+                        gl.zeros(
+                            [4 * 256],
+                            gl.int32,
+                            gl.BlockedLayout(
+                                [4 * 256 // THREADS], [64], [num_warps], [0]
+                            ),
+                        )
                     )
+            else:
+                listed = _list_row_candidates(
+                    row_desc,
+                    n_cols,
+                    group_hist,
+                    list_scores,
+                    list_cols,
+                    TOPK,
+                    GROUP,
+                    GROUP_UNROLL,
+                    BINS,
+                    LIST_CAP,
+                    COMPACT_VEC,
+                    num_warps,
+                )
+        elif CHUNKED:
+            if n_cols > chunk_min_cols:
+                # The chunk starts reuse the group histogram's storage.
+                listed = _list_chunk_candidates(
+                    cand_scores,
+                    cand_cols,
+                    counts,
+                    row,
+                    chunks,
+                    slab,
+                    group_hist.slice(0, MAX_CHUNKS),
+                    list_scores,
+                    list_cols,
+                    MAX_CHUNKS,
+                    LIST_CAP,
+                    LIST_VEC,
+                    num_warps,
+                )
+            else:
+                listed = _list_row_candidates(
+                    row_desc,
+                    n_cols,
+                    group_hist,
+                    list_scores,
+                    list_cols,
+                    TOPK,
+                    GROUP,
+                    GROUP_UNROLL,
+                    BINS,
+                    LIST_CAP,
+                    COMPACT_VEC,
+                    num_warps,
                 )
         else:
             listed = _list_row_candidates(
@@ -1232,94 +1342,48 @@ def gluon_qsa_block_topk_select_gfx950(
                 COMPACT_VEC,
                 num_warps,
             )
-    elif CHUNKED:
-        if n_cols > chunk_min_cols:
-            # The chunk starts reuse the group histogram's storage.
-            listed = _list_chunk_candidates(
-                cand_scores,
-                cand_cols,
-                counts,
-                row,
-                chunks,
-                slab,
-                group_hist.slice(0, MAX_CHUNKS),
-                list_scores,
-                list_cols,
-                MAX_CHUNKS,
-                LIST_CAP,
-                LIST_VEC,
+
+        if listed <= LIST_CAP:
+            # 3. Resolve the threshold on the list.
+            gl.barrier()
+            shape: gl.constexpr = [THREADS, LIST_VEC]
+            keys = _select_key(
+                list_scores.reshape(shape)
+                .load(list_layout)
+                .to(gl.float32, bitcast=True)
+            )
+            list_lane = gl.arange(0, THREADS, layout=gl.SliceLayout(1, list_layout))
+            index = (
+                list_lane[:, None] * LIST_VEC
+                + gl.arange(0, LIST_VEC, layout=gl.SliceLayout(0, list_layout))[None, :]
+            )
+            live = index < listed
+            prefix, shift, remaining = _radix_digits(
+                hist_smem.slice(GROUP_REGION, 8 * 256), keys, live, TOPK, num_warps
+            )
+            # 4. Write the selection in column order.
+            _write_selected(
+                out_row,
+                list_cols.reshape(shape).load(list_layout),
+                keys >> shift,
+                live,
+                prefix,
+                remaining,
+                0,
+                0,
                 num_warps,
             )
+            selected = gl.minimum(listed, TOPK)
         else:
-            listed = _list_row_candidates(
+            selected = _select_full_rows(
+                out_row,
                 row_desc,
                 n_cols,
-                group_hist,
-                list_scores,
-                list_cols,
+                hist_smem.slice(GROUP_REGION, 8 * 256),
                 TOPK,
-                GROUP,
-                GROUP_UNROLL,
-                BINS,
-                LIST_CAP,
                 COMPACT_VEC,
                 num_warps,
             )
-    else:
-        listed = _list_row_candidates(
-            row_desc,
-            n_cols,
-            group_hist,
-            list_scores,
-            list_cols,
-            TOPK,
-            GROUP,
-            GROUP_UNROLL,
-            BINS,
-            LIST_CAP,
-            COMPACT_VEC,
-            num_warps,
-        )
-
-    if listed <= LIST_CAP:
-        # 3. Resolve the threshold on the list.
-        gl.barrier()
-        shape: gl.constexpr = [THREADS, LIST_VEC]
-        keys = _select_key(
-            list_scores.reshape(shape).load(list_layout).to(gl.float32, bitcast=True)
-        )
-        list_lane = gl.arange(0, THREADS, layout=gl.SliceLayout(1, list_layout))
-        index = (
-            list_lane[:, None] * LIST_VEC
-            + gl.arange(0, LIST_VEC, layout=gl.SliceLayout(0, list_layout))[None, :]
-        )
-        live = index < listed
-        prefix, shift, remaining = _radix_digits(
-            hist_smem.slice(GROUP_REGION, 8 * 256), keys, live, TOPK, num_warps
-        )
-        # 4. Write the selection in column order.
-        _write_selected(
-            out_row,
-            list_cols.reshape(shape).load(list_layout),
-            keys >> shift,
-            live,
-            prefix,
-            remaining,
-            0,
-            0,
-            num_warps,
-        )
-        selected = gl.minimum(listed, TOPK)
-    else:
-        selected = _select_full_rows(
-            out_row,
-            row_desc,
-            n_cols,
-            hist_smem.slice(GROUP_REGION, 8 * 256),
-            TOPK,
-            COMPACT_VEC,
-            num_warps,
-        )
     # Fewer than TOPK finite scores: pad with -1.
     pad = gl.arange(0, TOPK, layout=out_layout)
     gl.store(

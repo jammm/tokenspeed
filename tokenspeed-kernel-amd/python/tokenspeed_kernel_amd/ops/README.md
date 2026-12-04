@@ -2789,6 +2789,17 @@ increasing order rather than by score.
      increasing column order (ties keep the smaller id, like the portable
      selection).
 
+  A row of at most 4032 scores (16k tokens at four tokens a block) is its
+  own list: steps 3 and 4 run on the scores as loaded, in column order,
+  with no group histogram and no compaction, and a row of at most `topk`
+  scores skips the radix passes too (every finite score is selected). The
+  result is the same selection: steps 1 and 2 only bound the list. Selection
+  alone in a replayed graph, 32 rows: 350 scores 15.5 -> 9.1 us, 2048 scores
+  19.1 -> 11.8 us, 4000 scores 17.0 -> 12.6 us; longer rows unchanged (8192
+  scores 17.5 us, 32768 scores 23.7 us). Long rows are bound by these stages,
+  not by their reads: with group maxima, 40000 scores take 24.5 us and 131072
+  scores 25.8 us.
+
   Rows whose candidates overflow the list (many equal scores) take four
   8-bit radix passes over the whole row instead. `-inf` and NaN scores are
   never selected. Supplied per-row lengths bound every load; columns beyond

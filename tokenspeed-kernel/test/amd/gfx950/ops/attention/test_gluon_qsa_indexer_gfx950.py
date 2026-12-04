@@ -507,6 +507,45 @@ def test_gluon_qsa_block_topk_select_matches_reference_in_large_batches(
     )
 
 
+# Rows that fit the selection's list (4032 scores) are selected from the
+# scores as loaded, and rows of at most topk scores keep every finite one:
+# lengths around both bounds, in batches of either warp count.
+@pytest.mark.parametrize("topk", [512, 2048])
+@pytest.mark.parametrize("batch", [10, 1100])
+def test_gluon_qsa_block_topk_select_rows_that_fit_the_list(topk, batch) -> None:
+    generator = torch.Generator(device="cpu").manual_seed(topk + batch)
+    cols = 4608
+    rows = _selection_rows(cols, generator)
+    logits = rows.repeat(batch // rows.shape[0] + 1, 1)[:batch].cuda()
+    bounds = [0, 1, topk - 1, topk, topk + 1, 4031, 4032, 4033, cols]
+    lengths = torch.tensor(
+        [bounds[(row // rows.shape[0]) % len(bounds)] for row in range(batch)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    if batch < len(bounds) * rows.shape[0]:
+        # One row kind per bound instead.
+        lengths = torch.tensor(
+            [bounds[row % len(bounds)] for row in range(batch)],
+            dtype=torch.int32,
+            device="cuda",
+        )
+    tail = torch.arange(cols, device="cuda")[None, :] >= lengths[:, None]
+    logits.masked_fill_(tail, float("inf"))
+    selected = launch_gluon_qsa_block_topk_select_gfx950(logits, topk, lengths=lengths)
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, topk, lengths), rtol=0, atol=0
+    )
+    # A row of at most topk scores selects exactly its finite ones.
+    short = torch.nonzero(lengths <= topk).flatten()[:20].tolist()
+    host = logits.cpu()
+    for row in short:
+        finite = int(
+            (host[row, : int(lengths[row])] >= torch.finfo(torch.float32).min).sum()
+        )
+        assert int((selected[row] >= 0).sum()) == finite
+
+
 def test_gluon_qsa_block_topk_select_rows_beyond_2gib() -> None:
     # Row bases are 64-bit: the second row starts 2 GiB into the scores.
     stride = 1 << 29
