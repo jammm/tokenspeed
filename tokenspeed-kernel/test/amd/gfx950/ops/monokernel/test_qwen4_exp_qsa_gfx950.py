@@ -111,9 +111,10 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
 # the gather of the earlier page address them.
 # An FP8 E4M3 KV cache (unit scale) holds the k and v rounded once from FP32.
 # At 140003 tokens a Q3 task scores two key tiles over pages it stages in
-# LDS, and the top-k runs over five chunks. At 300003 tokens of the
-# 1048576-position geometry a Q3 task scores three key tiles and the top-k
-# runs over ten chunks.
+# LDS, and the top-k runs over five chunks of 8192 blocks. At 300003 tokens
+# of the 1048576-position geometry a Q3 task scores three key tiles and the
+# top-k runs over 19 chunks of 4096 blocks; at 600003, over 19 of 8192. The
+# shorter contexts run chunks of 1024 blocks.
 @pytest.mark.parametrize(
     ("geo", "L", "far", "kv_dtype"),
     [
@@ -135,6 +136,7 @@ def _qsa_kernel(scratch, step, qsa_weights, cache, trace_buf, PLAN: gl.constexpr
         (QWEN4_35B_1M, 2603, None, torch.bfloat16),
         (QWEN4_35B_1M, 36003, None, torch.bfloat16),
         (QWEN4_35B_1M, 300003, None, torch.float8_e4m3fn),
+        (QWEN4_35B_1M, 600003, None, torch.float8_e4m3fn),
         (QWEN4_35B, 2603, None, torch.float8_e4m3fn),
         pytest.param(QWEN4_35B, 2603, None, torch.bfloat16, id="qwen4-fp8-proj"),
     ],

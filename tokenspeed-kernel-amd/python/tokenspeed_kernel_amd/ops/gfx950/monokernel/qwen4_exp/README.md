@@ -131,8 +131,8 @@ functions derive them from the dimensions).
 | `q1` | `qsa.py` | 218; 154 | 28 | 64 rows of `qkv_proj` or `index_qk_proj`. |
 | `q2` | `qsa.py` | 31; 23 per row | 200 | Q and K norm and MRoPE, the KV cache write (rounded once to the cache dtype), the index q heads, and the index key with its block compression. |
 | `q3` | `qsa.py` | 256 | 0 | Block scores `sum_h relu(q_h . k_b)` of a run of blocks. The rows come in groups of up to 4 rows of a request: a group's 16 index heads are the rows of one MFMA, which reads each compressed-key tile once for them. The blocks of all groups are one sequence that the tasks share out evenly, so a task's run lies in one group or crosses into the next ones, and every CTA streams the same number of keys whatever the requests' lengths. A task keeps two key tiles in flight. Only the requests with more complete blocks than `TOPK_BLOCKS` have blocks to score. |
-| `q4` | `qsa.py` | 8; 32 per row | 20 | The top `TOPK_BLOCKS` blocks of the row, one task per chunk of `SELECT_CHUNK` blocks of the longest context (`QsaDims.max_blocks`: 262144 positions; the Qwen4-35B-A3B checkpoint's 1048576): up to four 8-bit radix passes over the chunk's keys in LDS. In a context of more than one chunk, the chunks of a row run each pass together: each publishes its digit counts and takes the digit from the sum of every chunk's counts, then publishes its own selected blocks at their places in the selection. A chunk past the row's blocks does nothing. |
-| `q5` | `qsa.py` | 64 per row | 68 | Attention of one KV head over one of 32 splits of 128 tokens (BF16 MFMAs; an FP8 cache's K / V widen to BF16). Publishes `acc / l` and the base-2 LSE. A split past the attended tokens does nothing. The tasks are split-major: split `s` of every row comes before split `s + 1`. Past 4 rows, the tasks run in rounds; the later rounds hold the high splits. |
+| `q4` | `qsa.py` | 8; 32 per row | 20 | The top `TOPK_BLOCKS` blocks of the row, one task per chunk of the row's blocks, `SELECT_CHUNK` blocks at the longest context (`QsaDims.max_blocks`: 262144 positions; the Qwen4-35B-A3B checkpoint's 1048576) and 4096 or 1024 while the row's chunks then hold its blocks: up to four 8-bit radix passes over the chunk's keys in LDS. In a context of more than one chunk, the chunks of a row run each pass together: each publishes its digit counts and takes the digit from the sum of every chunk's counts, then publishes its own selected blocks at their places in the selection. A chunk past the row's blocks does nothing. |
+| `q5` | `qsa.py` | 64 per row | 68 | Attention of one KV head over one of 32 splits of 128 tokens (BF16 MFMAs; an FP8 cache's K / V widen to BF16). Publishes `acc / l` and the base-2 LSE. A split past the attended tokens does nothing. The tasks are split-major: split `s` of every row comes before split `s + 1`. Past 4 rows, the tasks run in rounds; the later rounds hold the high splits. A CTA's two tasks of one KV head of a row issue both gathers first and attend one poll of q, k and v. |
 | `q6` | `qsa.py` | 48; 32 per row, up to 4 rows | 0; 224 past 3 rows | The LSE merge of 128 dims of a head over the used splits, then the output gate. Publishes the result as BF16. It runs the rows of tasks at once that fit on the CTAs C1 does not use (`qsa.merge_rows`: 4, or 2 with 24 heads); past them, a task also merges the same dims of the further rows. |
 | `w1` | `warm.py` | 28, past 2 rows | 0 | Reads the next layer's late first-projection weights (`layer.late_weights`) into the memory-side cache. |
 | `c1` | `out_proj.py` | 160; 128 | 96 (a Qwen4-35B-A3B Gated DeltaNet layer: 64) | The output projection of 16 hidden columns, then the gated residual combine of the 4 streams. |
@@ -306,6 +306,19 @@ the crossover is near 12 rows.
   splits skip the poll. A spread split had less to attend, but `q5`'s time
   is about the same for one tile, and the merge polled 64 KiB a task
   (QSA layer 2 to 5 us slower at 4 rows).
+- `q4`'s chunks shrink with the context (`qsa.topk_stage`): a task's time
+  is the poll of its scores and a fixed count of instructions per tile of
+  keys, so the row's blocks spread over all of its tasks. At 131072 tokens,
+  32 tasks of 1024 blocks end 7 us before 4 tasks of 8192 (4 rows); at
+  524288, 32 of 4096 end 3 us before 16 of 8192. Tiles of 1024 keys for
+  every chunk size were 2 to 5 us slower at 1040000 tokens.
+- At 8 rows, the split of the partial block past the top-k blocks (1 to 3
+  tokens) is the second `q5` task of the CTAs of split 0. It does not wait
+  for `q4`, its gather issues with the first task's, and both attend one
+  poll of the row's q, k and v (`qsa.attention_stage_pair`): these CTAs end
+  7 us after the others instead of 11. Its attention still costs its 5 us
+  of instructions; every CTA has a first task, and those of the long
+  contexts a `q4` task before it.
 - `b3` runs the work of the tokens that does not need the state before the
   token loop, for every token at once: the q and k norms, the gates, and the
   replay payload stores. In the loop, each of the 8 waves repeated it for
