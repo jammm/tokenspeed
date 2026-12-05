@@ -55,6 +55,7 @@ from tokenspeed.runtime.layers.attention.qsa.metadata import (
     QSASelection,
     decode_query_lengths,
 )
+from tokenspeed.runtime.utils.tensor import select_rows
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -279,7 +280,7 @@ class QSAAttnBackend(MHAAttnBackend):
                 if draft_rows is None:
                     draft_rows = QSADraftRows(
                         selection,
-                        selected_blocks.index_select(0, gather_ids),
+                        select_rows(selected_blocks, gather_ids),
                         request_indices.index_select(0, gather_ids),
                         query_positions.index_select(0, gather_ids),
                     )
@@ -287,7 +288,7 @@ class QSAAttnBackend(MHAAttnBackend):
                     draft_rows = dataclasses.replace(
                         draft_rows,
                         selection=selection,
-                        selected_blocks=selected_blocks.index_select(0, gather_ids),
+                        selected_blocks=select_rows(selected_blocks, gather_ids),
                     )
                 share.qsa_draft_rows = draft_rows
                 selected_blocks = draft_rows.selected_blocks

@@ -70,6 +70,7 @@ from tokenspeed.runtime.models.qwen4_exp_monokernel import (
     enable_decode_monokernels,
 )
 from tokenspeed.runtime.utils import add_prefix
+from tokenspeed.runtime.utils.tensor import select_rows
 
 # The draft's embedding input projection, BF16 in every Quark export.
 _MTP_FC_EMBEDDING = "mtp.fc_embedding"
@@ -273,15 +274,15 @@ class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
             ctx.draft_narrowing.publish_accepted_prefix()
             q = self.attn.prologue(q, k, v, positions, ctx).q
             output = self.attn(
-                q.index_select(0, rows),
+                select_rows(q, rows),
                 k=None,
                 v=None,
                 positions=None,
                 ctx=ctx,
-                topk_indices=topk_indices.index_select(0, rows),
+                topk_indices=select_rows(topk_indices, rows),
             )
         if gate is not None:
-            sigmoid_mul(output, gate.index_select(0, rows))
+            sigmoid_mul(output, select_rows(gate, rows))
         return output
 
     def write_kv(
@@ -315,9 +316,7 @@ class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
             else self.self_attention(kwargs["positions"], mixed, ctx)
         )
         if ctx.draft_narrowing is not None and not ctx.forward_mode.is_idle():
-            residuals = tuple(
-                value.index_select(0, ctx.gather_ids) for value in residuals
-            )
+            residuals = tuple(select_rows(value, ctx.gather_ids) for value in residuals)
         mixed, residuals = self._finish_attention(attention_output, residuals, ctx)
         return self._run_mlp(mixed, residuals, ctx)
 
@@ -503,7 +502,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         prefill_topk, decode_topk = dsa_topk
         if decode_topk is None or decode_topk.shape[0] == 0:
             return dsa_topk
-        return prefill_topk, decode_topk.index_select(0, gather_ids)
+        return prefill_topk, select_rows(decode_topk, gather_ids)
 
     def begin_split_round(
         self, ctx: ForwardContext, rows: int

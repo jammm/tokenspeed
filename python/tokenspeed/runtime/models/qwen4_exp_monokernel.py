@@ -99,6 +99,7 @@ from tokenspeed.runtime.models.monokernel import (
     NoMonokernel,
     unserved_error,
 )
+from tokenspeed.runtime.utils.tensor import select_rows
 
 logger = logging.getLogger(__name__)
 
@@ -790,7 +791,7 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
         )
         live = ctx.gather_ids
         return (
-            hidden_states.index_select(0, live),
+            select_rows(hidden_states, live),
             positions.index_select(1, live).contiguous(),
         )
 
