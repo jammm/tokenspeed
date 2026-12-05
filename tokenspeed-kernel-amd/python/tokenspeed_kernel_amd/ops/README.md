@@ -5093,7 +5093,12 @@ never reaches memory.
 #### Contract
 
 - Contiguous FP16/BF16 `normalized [rows, 4 * H]`, fused down/inject weight
-  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`. Decode batches need
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`. Decode batches read the up
+  weight in MFMA operand order, the load-time copy
+  `prepare_gated_residual_up_weight` returns (one more `[4 * H, R]` tensor
+  per mixer, 4.2 MB at H2048 / R256; the model refreshes it in place when
+  the weight is reloaded), and are rejected without it; prefill batches read
+  the canonical weight. Decode batches need
   `4 * H` divisible by 1024 (one split per 1024-deep K slice) and `R` a
   power-of-two head of 32 to 256 (the largest power of two not above `R`,
   capped at 256) plus an optional power-of-two tail of at least 32, so each
@@ -5107,10 +5112,10 @@ never reaches memory.
   Split partials are summed in split order, so results are deterministic.
 - Row counts are runtime arguments within the decode tile buckets (down
   projection at `4 * H <= 8192`: up to 128, 192 and 256 rows, otherwise up to
-  32 and 256; up projection at a single 256 head: up to 32, 64, 128, 192 and
-  256 rows, with a tail: up to 16, 32, 48, 96, 128, 192 and 256) and one
-  prefill tile. The workgroup bound is where the
-  split-K pair stops beating the GEMM path (cold cache, rows 193 to 256 at
+  32 and 256; up projection at a single 256 head: up to 192 and 256 rows,
+  with a tail: up to 64, 128 and 256) and one prefill tile. The workgroup
+  bound is where the split-K pair
+  stops beating the GEMM path (cold cache, rows 193 to 256 at
   H2048 / R256: about 25 us against 30 us; 256 rows at H2560 / R320: 1 to 2 us
   slower; both break even near 400 rows at H2048 / R256): the down projection
   grows by about 0.03 us per row, since each extra 64-row tile adds
@@ -5144,10 +5149,23 @@ at 8 rows) cost about 0.9 us per launch at 8 rows and 0.4 us at 32.
 The up projection gives each workgroup 16 hidden columns (32 for the wide
 buckets) of all four branches as one MFMA tile, one branch per wave, with
 the rank loaded as a power-of-two head and tail (256 + 64 for R320, a single
-256 head for R256) so every load is in flight at once. A single 256 head
-wants about 256 workgroups (16-row tiles up to 32 rows, 32-row tiles to 64,
-then 32 x 32 or 32 x 16 tiles, 64 x 32 from 193 rows); a rank with a tail
-prefers fewer, wider tiles. The epilogue
+256 head for R256) so every load is in flight at once. Its weight goes
+straight into the MFMA operand registers. An operand is 16 weight rows by 32
+rank elements with lane `n + 16 * g` holding elements `8 * g` to `8 * g + 7`
+of row `n`, so in the canonical row-major weight the four lanes that share a
+cache line are 16 lanes apart and a load instruction is 64 separate
+accesses. The packed weight (`pack_gluon_hyperconnection_up_weight_gfx950`,
+`[4 * H / 16, R / 32, 4, 16, 8]`) stores every operand as one contiguous
+kilobyte in lane order: same values in the same registers, so results are
+bit-identical, and the launch is 0.3 us shorter at 8 to 32 rows, 0.9 us at
+128 and 0.7 us at 256 with the canonical tilings (graph replay, weights read
+from memory, H2048 / R256). With it a single 256 head keeps 16 x 16 tiles to
+192 rows and 32 x 32 above (256 rows: 6.2 us against 7.1 us for 64 x 32); a
+rank with a tail widens its tiles earlier (16 x 32 from 65 rows, 32 x 32
+from 129). The same packing does not help the down projection (its weight
+tile is shared by the workgroup's waves through LDS; reading it per wave
+costs more than the LDS pass saves: 256 rows 15.5 us against 11.3 us). The
+epilogue
 multiplies `sigmoid(gate)` with the matching normalized branch and sums the
 four branches across waves, so the gate tensor never reaches memory.
 

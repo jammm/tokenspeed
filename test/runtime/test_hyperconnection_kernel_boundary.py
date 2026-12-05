@@ -932,3 +932,59 @@ def test_prefill_weight_reload_preserves_graph(dtype):
             residuals[2], expected_inject, rtol=0.005, atol=0.002
         )
     graph.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("shape", [(2048, 256), (2560, 320)])
+@torch.inference_mode()
+def test_decode_up_weight_reload_preserves_graph(shape):
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("requires the gfx950 decode mix")
+    hidden_size, lowrank = shape
+    wide = 4 * hidden_size
+    with torch.device("cuda"):
+        mixer = GatedResidualSimple(
+            HyperConnectionConfig(
+                hc_count=4,
+                hidden_size=hidden_size,
+                hc_lowrank=lowrank,
+                params_dtype=torch.bfloat16,
+            )
+        ).to(dtype=torch.bfloat16)
+    param = mixer.mix_inject_proj.weight
+    projection = torch.randn_like(param) * 0.01
+    param.weight_loader(param, projection[:lowrank], "mix")
+    param.weight_loader(param, projection[lowrank : lowrank + 4], "inject")
+    up = mixer.input_mix_weight_up.weight
+    up.weight_loader(up, torch.randn_like(up) * 0.01)
+    # The decode pair reads the up weight from this load-time layout.
+    storage = mixer.packed_up_weight.data_ptr()
+    assert storage != up.data_ptr()
+    value = torch.randn(64, wide, device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        mixer.mix(value, normalized=value)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        result, _ = mixer.mix(value, normalized=value)
+    for _ in range(2):
+        up.weight_loader(up, torch.randn_like(up) * 0.05)
+        assert mixer.packed_up_weight.data_ptr() == storage
+        graph.replay()
+        expected, _ = gated_residual_mix(
+            value,
+            param,
+            up,
+            4,
+            hidden_size,
+            lowrank,
+            projection_rows=lowrank + 4,
+            weights_independent=True,
+            override="triton_hyperconnection_mix",
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(result, expected, rtol=0.01, atol=0.004)

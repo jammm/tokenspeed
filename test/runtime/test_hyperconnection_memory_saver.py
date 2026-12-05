@@ -232,6 +232,7 @@ def _check_gfx950_mix_workspaces_survive_release(
         up_param = mixer.input_mix_weight_up.weight
         up_param.weight_loader(up_param, up)
         del projection, up
+    assert mixer.packed_up_weight is not None
     with saver.named_region("executor_inputs"):
         hyper_input = torch.randn(
             hyperconnection.MAX_ROWS,
@@ -270,8 +271,10 @@ def _check_gfx950_mix_workspaces_survive_release(
         for _ in range(3):
             torch.cuda.synchronize()
             # Raw bytes: the split partials start uninitialized, NaN patterns included.
+            # The decode pair's up weight layout was packed with the weights.
             retained = [
-                (t, t.data_ptr(), t.cpu().view(torch.uint8)) for t in tensors.values()
+                (t, t.data_ptr(), t.cpu().view(torch.uint8))
+                for t in (*tensors.values(), mixer.packed_up_weight)
             ]
             torch.cuda.empty_cache()
             free_before = torch.cuda.mem_get_info()[0]

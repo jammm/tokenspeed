@@ -65,6 +65,7 @@ from tokenspeed_kernel.ops import gemm as gemm_ops  # noqa: E402
 from tokenspeed_kernel.ops.residual import (  # noqa: E402
     gated_residual_mix,
     pad_gated_residual_projection_weight,
+    prepare_gated_residual_up_weight,
 )
 
 # name -> (N, K, row segments). The segments tile 1..the most rows served; a
@@ -267,6 +268,8 @@ def test_hyperconnection_mix_launches_no_hipblaslt_kernel(rows: int, lowrank_row
         (wide, lowrank), dtype=torch.bfloat16, device="cuda", generator=generator
     )
 
+    packed_up = prepare_gated_residual_up_weight(up, hc_count, hidden_size, lowrank)
+
     def run():
         return gated_residual_mix(
             normalized,
@@ -277,6 +280,7 @@ def test_hyperconnection_mix_launches_no_hipblaslt_kernel(rows: int, lowrank_row
             lowrank,
             projection_rows=projection_rows,
             weights_independent=True,
+            packed_up_weight=packed_up,
         )
 
     assert _launched_tensile_kernels(run) == []
