@@ -1327,7 +1327,9 @@ def test_executor_prepares_eager_prefill_metadata_before_any_layer(
         output_layout=ForwardOutputLayout(1, 1, 1, 1),
     )
     executor = object.__new__(ModelExecutor)
-    executor.config = SimpleNamespace(pp_size=1, data_parallel_size=dp_size)
+    executor.config = SimpleNamespace(
+        pp_size=1, data_parallel_size=dp_size, coordinated_dp_size=dp_size
+    )
     executor._active_positions_override = torch.arange(7)
     executor._active_multimodal_context = None
     executor.runtime_states = SimpleNamespace(has_request_token_history=False)

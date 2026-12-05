@@ -1800,7 +1800,9 @@ def probe_arena_floor(
             and prefill_graph_tokens > 0
             and not server_args.disable_prefill_graph
             and decoder_rows_per_request is None
-            and server_args.mapping.attn.dp_size == 1
+            # Attention-DP ranks kept in step capture no inline graph; ranks
+            # that advance independently capture like a lone replica.
+            and not server_args.mapping.requires_forward_coordination
         ):
             default_requests = prefill_token_bucket_ceiling(
                 prefill_graph_tokens, server_args.chunked_prefill_size
