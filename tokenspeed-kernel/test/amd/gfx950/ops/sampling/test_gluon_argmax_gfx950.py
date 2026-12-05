@@ -323,11 +323,109 @@ def test_argmax_public_dispatch_and_repeated_graph_calls():
             torch.testing.assert_close(out.long(), expected, atol=0, rtol=0)
 
 
+def test_argmax_concurrent_streams_do_not_disturb_each_other():
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    xs = [torch.randn(4, MODEL_VOCABS["dsv4"], device="cuda") for _ in streams]
+    outputs = [torch.empty(4, dtype=torch.int64, device="cuda") for _ in streams]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+    for _ in range(20):
+        for stream, x, out in zip(streams, xs, outputs):
+            with torch.cuda.stream(stream):
+                _argmax(x, out=out)
+    for stream in streams:
+        stream.synchronize()
+    for x, out in zip(xs, outputs):
+        torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
+
+
+# The partial results are temporaries of a call: eager calls of every split
+# tier, row counts not seen before and a captured graph leave nothing
+# allocated once the caller's tensors and the graph are gone.
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 keeps no scratch")
+def test_argmax_keeps_no_memory_between_calls():
+    vocab = MODEL_VOCABS["dsv4"]
+    x = torch.randn(300, vocab, device="cuda", dtype=torch.bfloat16)
+    expected = torch.argmax(x, dim=-1)
+    # Compile every tier before measuring.
+    for rows in (1, 40, 300):
+        _argmax(x[:rows], out=None)
+    torch.cuda.synchronize()
+    allocated = torch.cuda.memory_allocated()
+    for rows in (1, 7, 32, 33, 64, 65, 129, 300):
+        out = _argmax(x[:rows], out=None)
+        torch.testing.assert_close(out, expected[:rows], atol=0, rtol=0)
+        del out
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        stream.wait_stream(torch.cuda.current_stream())
+        out = _argmax(x[:9], out=None)
+    stream.synchronize()
+    torch.testing.assert_close(out, expected[:9], atol=0, rtol=0)
+    del out
+    assert torch.cuda.memory_allocated() == allocated
+    graph = torch.cuda.CUDAGraph()
+    captured = torch.empty(48, dtype=torch.int32, device="cuda")
+    with torch.cuda.graph(graph):
+        _argmax(x[:48], out=captured)
+    graph.replay()
+    torch.testing.assert_close(captured.long(), expected[:48], atol=0, rtol=0)
+    del graph, captured
+    assert torch.cuda.memory_allocated() == allocated
+
+
+# Rows whose element offset from the first row exceeds 2**31: widely spaced
+# rows of a pool that is mostly never touched. One split (stored index) and
+# several splits (partial results).
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 row offsets")
+@pytest.mark.parametrize("N", [8192, 40000])
+def test_argmax_rows_past_int32_element_offsets(N):
+    rows, stride = 6, 2**29 + 64
+    needed = rows * stride * 2 + 2**30
+    if torch.cuda.mem_get_info()[0] < needed:
+        pytest.skip(f"rows past 2**31 elements need {needed / 2**30:.1f} GiB free")
+    pool = torch.empty((rows, stride), dtype=torch.bfloat16, device="cuda")
+    x = pool[:, :N]
+    assert (rows - 1) * x.stride(0) + N > 2**31
+    generator = torch.Generator(device="cuda").manual_seed(N)
+    x.copy_(torch.randn((rows, N), device="cuda", generator=generator))
+    # A tie in the last row, and its last column the largest of another.
+    x[-1, 77] = x[-1, N - 5] = 30.0
+    x[-2, N - 1] = 31.0
+    out = _argmax(x, out=None)
+    torch.testing.assert_close(out, torch.argmax(x.float(), dim=-1), atol=0, rtol=0)
+    assert out[-1].item() == 77 and out[-2].item() == N - 1
+
+
+# A row's loads take 32-bit byte offsets from the row's base: a row of 2 GiB
+# is not launched and takes the torch fallback.
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 load reach")
+def test_argmax_falls_back_for_rows_past_the_load_reach():
+    N = 2**30
+    if torch.cuda.mem_get_info()[0] < 3 * N * 2:
+        pytest.skip("a 2 GiB row and its reference need 6 GiB free")
+    x = torch.zeros((1, N), dtype=torch.bfloat16, device="cuda")
+    x[0, N - 3] = 1.0
+    launches = []
+
+    def record(*args, **kwargs):
+        launches.append(kwargs["N"])
+
+    argmax_impl.gluon_argmax_gfx950.add_pre_run_hook(record)
+    try:
+        out = _argmax(x, out=None)
+    finally:
+        argmax_impl.gluon_argmax_gfx950.pre_run_hooks.remove(record)
+    assert not launches
+    assert out.item() == N - 3
+
+
 def _scratch_cache_keys_for(logits, stream):
     prefix = (logits.device.index, stream.cuda_stream, logits.shape[0])
     return [key for key in argmax_impl._scratch_cache if key[:3] == prefix]
 
 
+@pytest.mark.skipif(_ARCH != "gfx1250", reason="gfx1250 caches atomic scratch")
 def test_argmax_concurrent_streams_use_independent_scratch():
     streams = [torch.cuda.Stream(), torch.cuda.Stream()]
     xs = [torch.randn(4, MODEL_VOCABS["dsv4"], device="cuda") for _ in streams]
@@ -358,6 +456,7 @@ def test_argmax_concurrent_streams_use_independent_scratch():
         torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
 
 
+@pytest.mark.skipif(_ARCH != "gfx1250", reason="gfx1250 caches atomic scratch")
 def test_argmax_first_capture_does_not_cache_graph_pool_scratch():
     x = torch.randn(7, MODEL_VOCABS["dsv4"], device="cuda")
     out = torch.empty(7, dtype=torch.int64, device="cuda")

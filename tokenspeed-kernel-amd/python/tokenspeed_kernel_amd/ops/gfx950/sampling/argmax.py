@@ -35,7 +35,6 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_OUT_DTYPES = (torch.int32, torch.int64)
 _MIN_GLUON_VOCAB_SIZE = 4096
 _INT32_MAX = gl.constexpr(2**31 - 1)
-_scratch_cache: dict[tuple[int, int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @gluon.jit
@@ -58,7 +57,27 @@ _NUM_WARPS = 8
 _TILE = _TILE_ELEMS_PER_THREAD * 64 * _NUM_WARPS
 
 
-@gluon.jit
+def _argmax_launch_metadata(grid, kernel, args):
+    """Report the logits read and the results stored to Proton."""
+    rows, splits = grid[0], args["NUM_SPLITS"]
+    # A split stores its (value, index) pair; a row of one split its index.
+    stored = rows * splits * 8 if splits > 1 else rows * args["out"].element_size()
+    return {
+        "name": f"{kernel.name} (rows={rows}, splits={splits})",
+        "bytes": rows * args["N"] * args["logits"].element_size() + stored,
+    }
+
+
+def _argmax_reduce_launch_metadata(grid, kernel, args):
+    """Report the partial results read and the indices stored to Proton."""
+    rows = args["rows"]
+    return {
+        "name": f"{kernel.name} (rows={rows})",
+        "bytes": rows * (args["NUM_SPLITS"] * 8 + args["out"].element_size()),
+    }
+
+
+@gluon.jit(launch_metadata=_argmax_launch_metadata)
 def gluon_argmax_gfx950(
     logits,
     partial_values,
@@ -81,6 +100,9 @@ def gluon_argmax_gfx950(
     """
     row = gl.program_id(0)
     split = gl.program_id(1)
+    # The row's offset grows with the row count: 64-bit, once per program.
+    # Columns stay 32-bit offsets from it.
+    row_logits = logits + row.to(gl.int64) * stride_m
     layout: gl.constexpr = gl.BlockedLayout([LOAD_ELEMS], [64], [gl.num_warps()], [0])
     offs = gl.arange(0, TILE, layout=layout)
     best_val = gl.full([TILE], -float("inf"), gl.float32, layout)
@@ -91,8 +113,8 @@ def gluon_argmax_gfx950(
         cols = start + offs
         mask = cols < end
         vals = cdna4.buffer_load(
-            logits,
-            row * stride_m + cols,
+            row_logits,
+            cols,
             mask=mask,
             other=-float("inf"),
             # Each logit is read once: non-temporal (`nt`) loads, 10-30% faster
@@ -118,7 +140,7 @@ def gluon_argmax_gfx950(
 
 
 # The row count varies per batch: one compiled variant serves all.
-@gluon.jit(do_not_specialize=("rows",))
+@gluon.jit(launch_metadata=_argmax_reduce_launch_metadata, do_not_specialize=("rows",))
 def gluon_argmax_reduce_gfx950(
     partial_values,
     partial_indices,
@@ -177,25 +199,26 @@ def _supports_gluon(logits: torch.Tensor) -> bool:
         return False
     if logits.stride(1) != 1:
         return False
+    # A row's loads take 32-bit byte offsets from the row's base, the masked
+    # end of its last tile included.
+    if (logits.shape[1] + _TILE) * logits.element_size() >= 2**31:
+        return False
     return True
 
 
-def _get_split_scratch(
+def _split_partials(
     M: int, num_splits: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    stream = triton.runtime.driver.active.get_current_stream(device.index)
-    key = (device.index, stream, M, num_splits)
-    scratch = _scratch_cache.get(key)
-    if scratch is None:
-        partial_values = torch.empty(
-            (M, num_splits), dtype=torch.float32, device=device
-        )
-        partial_indices = torch.empty((M, num_splits), dtype=torch.int32, device=device)
-        scratch = (partial_values, partial_indices)
-        # Never retain allocations from a graph-private pool for eager reuse.
-        if not torch.cuda.is_current_stream_capturing():
-            _scratch_cache[key] = scratch
-    return scratch
+    """The best ``(values, indices)`` of each row's splits, for one call.
+
+    The split launch writes every entry before the reduce launch reads it,
+    so they are temporaries of the call (of the graph, when captured) and
+    nothing outlives it.
+    """
+    return (
+        torch.empty((M, num_splits), dtype=torch.float32, device=device),
+        torch.empty((M, num_splits), dtype=torch.int32, device=device),
+    )
 
 
 def _select_config(M: int, N: int) -> int:
@@ -262,10 +285,7 @@ def _warm_argmax_variants(logits: torch.Tensor) -> None:
     N = logits.shape[1]
     for rows in _SELECT_TIER_ROWS:
         splits = _select_config(rows, N)
-        scratch = (
-            torch.empty((rows, splits), dtype=torch.float32, device=logits.device),
-            torch.empty((rows, splits), dtype=torch.int32, device=logits.device),
-        )
+        scratch = _split_partials(rows, splits, logits.device)
         for dtype in _SUPPORTED_OUT_DTYPES:
             out = torch.empty((rows,), dtype=dtype, device=logits.device)
             _, args, kwargs = _argmax_launch(logits, out, rows, scratch)
@@ -303,7 +323,7 @@ def launch_gluon_argmax_gfx950(
 
     if warm_variants:
         _warm_argmax_variants(logits)
-    scratch = _get_split_scratch(M, _select_config(M, N), logits.device)
+    scratch = _split_partials(M, _select_config(M, N), logits.device)
     grid, args, kwargs = _argmax_launch(logits, out, M, scratch)
     gluon_argmax_gfx950[grid](*args, **kwargs)
     if scratch[0].shape[1] > 1:

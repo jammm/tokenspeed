@@ -3889,10 +3889,14 @@ PyTorch.
 - Ties choose the lowest index. The kernels ignore NaNs; all-NaN rows
   return `-1`. Unsupported inputs fall back to `torch.argmax`, including its
   NaN semantics.
-- The operator isolates scratch by device and stream and reuses it across
-  serialized calls. Graphs sharing warmed scratch must also replay serially.
-  Warm up on the capture stream to avoid scratch initialization during capture;
-  cold captures keep their allocations out of the eager cache.
+- On gfx950 the partial results of a call are its own temporaries (the
+  graph's, when captured): the operator keeps no memory between calls. Row
+  offsets are 64-bit, so the row count is bounded by memory alone; a row of
+  2 GiB or more falls back to `torch.argmax`.
+- On gfx1250 the operator isolates scratch by device and stream and reuses it
+  across serialized calls. Graphs sharing warmed scratch must also replay
+  serially. Warm up on the capture stream to avoid scratch initialization
+  during capture; cold captures keep their allocations out of the eager cache.
 
 #### Algorithm
 
