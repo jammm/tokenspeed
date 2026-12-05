@@ -252,7 +252,7 @@ if current_platform().is_amd:
 
         The final state is FP32 K-last ``[N, HV, V, K]``, as the Triton
         backend returns it. The launches are sized from the token extent and
-        the sequence count, and the kernels find their chunks in
+        the sequence count, and a plan kernel finds the chunks in
         ``cu_seqlens`` on device, so a CUDA graph captured at one shape
         replays any bounds of that shape (``gdn_chunk_prefill_capturable``).
         """

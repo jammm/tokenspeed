@@ -285,6 +285,7 @@ def test_gluon_prefill_no_recompile_across_shapes() -> None:
     from tokenspeed_kernel.ops.tuning import kernel_warmup
 
     kernels = (
+        _prefill.gluon_gdn_chunk_prefill_plan_gfx950,
         _prefill.gluon_gdn_chunk_prefill_prepare_gfx950,
         _prefill.gluon_gdn_chunk_prefill_gfx950,
         _prefill.gluon_gdn_chunk_prefill_summary_gfx950,

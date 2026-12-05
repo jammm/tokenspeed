@@ -320,9 +320,9 @@ reads `cu_seqlens` (and `GdnStateCheckpoints.cu_starts`) on device, so a
 replay with rewritten bounds of that shape stays valid. FlashInfer's CuTe
 prefill and the gfx950 Gluon prefill qualify; the portable Triton pipeline
 does not, since `prepare_chunk_indices` sizes its grid from the host chunk
-count. The Gluon kernel finds each chunk in the device bounds and decides
-its time-group split per sequence on device, so a sequence's result does not
-depend on bucket padding or unused request slots
+count. The Gluon kernel plans its chunks from the device bounds in a plan
+kernel and decides its time-group split per sequence on device, so a
+sequence's result does not depend on bucket padding or unused request slots
 (see `tokenspeed_kernel_amd/ops/README.md`, "gfx950 GDN chunked prefill").
 
 ## Variable prefill lengths

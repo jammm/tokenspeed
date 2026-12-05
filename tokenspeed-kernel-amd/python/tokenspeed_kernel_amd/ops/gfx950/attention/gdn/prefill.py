@@ -33,7 +33,8 @@ decays. Per 64-token chunk, with ``gc`` the chunk-local gate cumsum:
     o   = scale (e^gc (qn S^T) + Aqk v)
     S   = e^(gc_last) S + (e^(gc_last - gc) v)^T kn
 
-The prepare kernel fuses the Q/K L2 norm, the gate cumsum, KK^T, the
+A plan kernel numbers the chunks from the device bounds. The prepare kernel
+fuses the Q/K L2 norm, the gate cumsum, KK^T, the
 triangular solve and the W/U recompute (one program per (chunk, value head));
 it writes w, u, Aqk, the cumsum and the normalized Q/K once per key head. The
 walk fuses the state recurrence with the output, so neither the per-chunk
@@ -48,6 +49,7 @@ from __future__ import annotations
 import functools
 
 import torch
+from tokenspeed_kernel_amd._extern import extern_compile_options, wave_inclusive_sum_i32
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
     _band_index,
@@ -110,42 +112,7 @@ def _l2norm_rows(x, L2NORM: gl.constexpr):
     return x.to(gl.bfloat16)
 
 
-@gluon.jit
-def _locate_chunk(cu_seqlens, num_sequences, chunk, BT: gl.constexpr, NW: gl.constexpr):
-    """``(sequence, local chunk)`` of packed chunk ``chunk``, from the device bounds.
-
-    Every sequence is cut into ``BT``-token chunks from its own start, and the
-    chunks are numbered sequence after sequence; the sequence is -1 for a
-    chunk past the last one. The bounds are read in blocks of 64 sequences,
-    so the cost per program is two vector loads for serving batch sizes. A
-    block fills one wave and every wave holds a copy of it, so the prefix sum
-    and the reductions stay inside a wave: spread over the waves (64 lanes
-    each of a wider block) they exchange through LDS, which cost a
-    4 x 1024-token prefill of 48 value heads 15 us on MI350X (3216 programs).
-    """
-    BLOCK: gl.constexpr = 64
-    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-    lanes = gl.arange(0, BLOCK, layout=layout)
-    sequence = chunk * 0 - 1
-    local_chunk = chunk * 0
-    passed = chunk * 0
-    for start in range(0, num_sequences, BLOCK):
-        index = start + lanes
-        live = index < num_sequences
-        lo = gl.load(cu_seqlens + index, mask=live, other=0).to(gl.int32)
-        hi = gl.load(cu_seqlens + index + 1, mask=live, other=0).to(gl.int32)
-        chunks = (hi - lo + BT - 1) // BT
-        after = passed + gl.cumsum(chunks, 0)
-        hit = (after - chunks <= chunk) & (chunk < after)
-        sequence = gl.maximum(sequence, gl.max(gl.where(hit, index, -1), 0))
-        local_chunk += gl.sum(gl.where(hit, chunk - (after - chunks), 0), 0)
-        passed += gl.sum(chunks, 0)
-    return sequence, local_chunk
-
-
-@gluon.jit(
-    launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_sequences",)
-)
+@gluon.jit(launch_metadata=_prefill_launch_metadata)
 def gluon_gdn_chunk_prefill_prepare_gfx950(
     q,
     k,
@@ -159,7 +126,7 @@ def gluon_gdn_chunk_prefill_prepare_gfx950(
     aqk,
     gcum,
     cu_seqlens,
-    num_sequences,
+    chunk_table,
     HQ: gl.constexpr,
     HV: gl.constexpr,
     D: gl.constexpr,
@@ -170,19 +137,22 @@ def gluon_gdn_chunk_prefill_prepare_gfx950(
 ):
     """Everything the walk reads for one (chunk, value head), in one program.
 
-    The grid covers a bound on the packed chunk count; each program finds its
-    chunk in the device bounds and those past the live chunks exit. The chunk
-    is held as [NB, BC, D] bands, one per warp. Akk and Aqk come from one
+    The grid covers a bound on the packed chunk count; each program reads its
+    ``(sequence, local chunk)`` from the plan kernel's ``chunk_table``, and
+    those past the live chunks (sequence -1) exit. The chunk is held as
+    [NB, BC, D] bands, one per warp. Akk and Aqk come from one
     batched band MFMA per column band; I + Akk is inverted in FP32 by band
     (diagonal blocks by repeated squaring, off-diagonal blocks a diagonal at a
     time), then W and U are [BT, BT] x [BT, D] products.
     """
     NB: gl.constexpr = BT // BC
     GROUP: gl.constexpr = HV // HQ
-    chunk = gl.program_id(0)
-    head = gl.program_id(1)
+    # Head-major: the programs past the live chunks come last.
+    chunk = gl.program_id(0) // HV
+    head = gl.program_id(0) % HV
     khead = head // GROUP
-    sequence, local_chunk = _locate_chunk(cu_seqlens, num_sequences, chunk, BT, NW)
+    sequence = gl.load(chunk_table + chunk * 2)
+    local_chunk = gl.load(chunk_table + chunk * 2 + 1)
     if sequence < 0:
         return
     begin = gl.load(cu_seqlens + sequence).to(gl.int32)
@@ -693,66 +663,114 @@ _SPLIT_MAX_GROUPS = gl.constexpr(32)
 _SPLIT_FILL_CHUNKS = gl.constexpr(48)
 
 
-@gluon.jit
-def _time_groups(
+@gluon.jit(
+    launch_metadata=_prefill_launch_metadata,
+    do_not_specialize=("num_sequences", "chunk_capacity", "long_capacity"),
+)
+def gluon_gdn_chunk_prefill_plan_gfx950(
     cu_seqlens,
     num_sequences,
-    sequence,
+    chunk_capacity,
+    long_capacity,
+    chunk_table,
+    sequence_plan,
+    long_plan,
     HV: gl.constexpr,
     V: gl.constexpr,
     BT: gl.constexpr,
     CUS: gl.constexpr,
-    NW: gl.constexpr,
+    SPLIT: gl.constexpr,
 ):
-    """``(time groups, long rank)`` of ``sequence``; the rank counts the long
-    sequences before it (see ``_SPLIT_MIN_CHUNKS``). The bounds are scanned as
-    in ``_locate_chunk``."""
+    """Plan the launch from the device bounds: one program per 64 chunk slots.
+
+    ``chunk_table[c]`` is the ``(sequence, local chunk)`` of packed chunk
+    ``c`` (sequence -1 past the live chunks), so the prepare kernel reads its
+    chunk as it would read a host chunk index. Every sequence is cut into
+    ``BT``-token chunks from its own start, and the chunks are numbered
+    sequence after sequence. The bounds are read in blocks of 64 sequences, a
+    lane each; the block's chunk ends are then broadcast to every lane, which
+    holds one slot and counts the sequences ending at or before it (its
+    sequence) and their chunks (its sequence's first chunk).
+
+    With ``SPLIT``, program ``p`` also decides the time groups of sequences
+    ``[64 p, 64 p + 64)`` (see ``_SPLIT_MIN_CHUNKS``): ``sequence_plan[s]`` is
+    ``(time groups, long rank)``, ``long_plan[0]`` the number of long
+    sequences and ``long_plan[1 + r]`` the sequence of long rank ``r`` for
+    ``r < long_capacity``.
+    """
     BLOCK: gl.constexpr = 64
-    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-    lanes = gl.arange(0, BLOCK, layout=layout)
-    long_count = sequence * 0
-    rank = sequence * 0
+    tile: gl.constexpr = gl.BlockedLayout([1, BLOCK], [64, 1], [1, 1], [1, 0])
+    bounds_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
+    broadcast: gl.constexpr = gl.SliceLayout(0, tile)
+    program = gl.program_id(0)
+    slot = program * BLOCK + gl.arange(0, BLOCK, layout=gl.SliceLayout(1, tile))
+    lanes = gl.arange(0, BLOCK, layout=bounds_layout)
+    sequence = gl.zeros([BLOCK], gl.int32, gl.SliceLayout(1, tile))
+    first_chunk = gl.zeros([BLOCK], gl.int32, gl.SliceLayout(1, tile))
+    passed = program * 0
+    long_count = program * 0
+    long_before = program * 0
+    own_chunks = gl.zeros([BLOCK], gl.int32, bounds_layout)
     for start in range(0, num_sequences, BLOCK):
         index = start + lanes
         live = index < num_sequences
         lo = gl.load(cu_seqlens + index, mask=live, other=0).to(gl.int32)
         hi = gl.load(cu_seqlens + index + 1, mask=live, other=0).to(gl.int32)
-        is_long = ((hi - lo + BT - 1) // BT >= _SPLIT_MIN_CHUNKS).to(gl.int32)
-        long_count += gl.sum(is_long, 0)
-        rank += gl.sum(gl.where(index < sequence, is_long, 0), 0)
-    length = gl.load(cu_seqlens + sequence + 1).to(gl.int32) - gl.load(
-        cu_seqlens + sequence
-    ).to(gl.int32)
-    chunks = (length + BT - 1) // BT
-    planes = gl.maximum(long_count, 1) * HV
-    groups = gl.minimum(gl.minimum(CUS // planes, chunks // 4), _SPLIT_MAX_GROUPS)
-    unsplit_fills = planes * (V // 32) >= 3 * CUS // 4
-    split = (
-        (chunks >= _SPLIT_MIN_CHUNKS)
-        & (groups >= _SPLIT_MIN_GROUPS)
-        & ((chunks >= _SPLIT_FILL_CHUNKS) | (unsplit_fills == 0))
+        chunks = (hi - lo + BT - 1) // BT
+        after = gl.convert_layout(passed + wave_inclusive_sum_i32(chunks), broadcast)
+        ended = after[None, :] <= slot[:, None]
+        sequence += gl.sum(ended.to(gl.int32), 1)
+        first_chunk += gl.sum(
+            gl.where(ended, gl.convert_layout(chunks, broadcast)[None, :], 0), 1
+        )
+        passed += gl.sum(chunks, 0)
+        if SPLIT:
+            is_long = (chunks >= _SPLIT_MIN_CHUNKS).to(gl.int32)
+            long_count += gl.sum(is_long, 0)
+            long_before += gl.sum(gl.where(index < program * BLOCK, is_long, 0), 0)
+            own_chunks = gl.where(start == program * BLOCK, chunks, own_chunks)
+    # Every sequence ends at or before a slot past the live chunks.
+    in_table = slot < chunk_capacity
+    gl.store(
+        chunk_table + slot * 2,
+        gl.where(sequence < num_sequences, sequence, -1),
+        mask=in_table,
     )
-    return 1 + split.to(gl.int32) * (groups - 1), rank
+    gl.store(chunk_table + slot * 2 + 1, slot - first_chunk, mask=in_table)
+    if SPLIT:
+        # Program p's own block of sequences, kept from the scan.
+        index = program * BLOCK + lanes
+        live = index < num_sequences
+        chunks = own_chunks
+        is_long = (chunks >= _SPLIT_MIN_CHUNKS).to(gl.int32)
+        rank = long_before + wave_inclusive_sum_i32(is_long) - is_long
+        planes = gl.maximum(long_count, 1) * HV
+        groups = gl.minimum(gl.minimum(CUS // planes, chunks // 4), _SPLIT_MAX_GROUPS)
+        unsplit_fills = planes * (V // 32) >= 3 * CUS // 4
+        split = (
+            (chunks >= _SPLIT_MIN_CHUNKS)
+            & (groups >= _SPLIT_MIN_GROUPS)
+            & ((chunks >= _SPLIT_FILL_CHUNKS) | (unsplit_fills == 0))
+        )
+        gl.store(
+            sequence_plan + index * 2, 1 + split.to(gl.int32) * (groups - 1), mask=live
+        )
+        gl.store(sequence_plan + index * 2 + 1, rank, mask=live)
+        gl.store(
+            long_plan + 1 + rank,
+            index,
+            mask=live & (is_long == 1) & (rank < long_capacity),
+        )
+        gl.store(long_plan + lanes * 0, long_count + lanes * 0, mask=lanes == 0)
 
 
 @gluon.jit
-def _long_sequence(cu_seqlens, num_sequences, rank, BT: gl.constexpr, NW: gl.constexpr):
-    """Index of the long sequence of this ``rank`` (0-based), or -1."""
-    BLOCK: gl.constexpr = 64
-    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-    lanes = gl.arange(0, BLOCK, layout=layout)
-    found = rank * 0 - 1
-    passed = rank * 0
-    for start in range(0, num_sequences, BLOCK):
-        index = start + lanes
-        live = index < num_sequences
-        lo = gl.load(cu_seqlens + index, mask=live, other=0).to(gl.int32)
-        hi = gl.load(cu_seqlens + index + 1, mask=live, other=0).to(gl.int32)
-        is_long = ((hi - lo + BT - 1) // BT >= _SPLIT_MIN_CHUNKS).to(gl.int32)
-        hit = (is_long == 1) & (passed + gl.cumsum(is_long, 0) - 1 == rank)
-        found = gl.maximum(found, gl.max(gl.where(hit, index, -1), 0))
-        passed += gl.sum(is_long, 0)
-    return found
+def _long_sequence(long_plan, sequence_plan, rank):
+    """``(sequence, time groups)`` of long rank ``rank``; no groups past the
+    long sequences."""
+    live = rank < gl.load(long_plan)
+    sequence = gl.load(long_plan + 1 + rank) * live.to(gl.int32)
+    return sequence, gl.load(sequence_plan + sequence * 2) * live.to(gl.int32)
 
 
 @gluon.jit(
@@ -774,6 +792,8 @@ def gluon_gdn_chunk_prefill_gfx950(
     checkpoint_starts,
     checkpoint_every,
     cu_seqlens,
+    sequence_plan,
+    long_plan,
     num_sequences,
     group_planes,
     SCALE: gl.constexpr,
@@ -784,47 +804,61 @@ def gluon_gdn_chunk_prefill_gfx950(
     BT: gl.constexpr,
     BV: gl.constexpr,
     NW: gl.constexpr,
-    CUS: gl.constexpr,
     SPLIT: gl.constexpr,
     STORE_CHECKPOINTS: gl.constexpr,
 ):
     """Walk one (row block, sequence, value head, time group); write its output.
 
-    Without ``SPLIT`` (no sequence of the launch can split) each sequence
-    walks from its initial state in one group. With it, each sequence finds
-    its own time groups; the groups past them exit, an unsplit sequence walks
-    from its initial state, and each group of a split one starts from its
-    ``group_entry`` state (``[groups, group_planes, V, K]``, planes indexed by
-    the long rank), which the summary and chain kernels produce. The last
-    group writes the FP32 final state.
+    Planes ``[0, N * HV)`` walk time group 0 of every (sequence, value head)
+    from its initial state. Without ``SPLIT`` (no sequence of the launch can
+    split) that is the whole sequence. With it, each sequence takes its time
+    groups from the plan, and planes ``N * HV + (g - 1) * group_planes +
+    rank_head`` walk group ``g >= 1`` of the long sequences, by long rank;
+    those past the long sequences or their groups exit. Each group past the
+    first starts from its ``group_entry`` state (``[groups, group_planes, V,
+    K]``), which the summary and chain kernels produce. The last group writes
+    the FP32 final state.
     """
     value0 = gl.program_id(0) * BV
-    sequence_head = gl.program_id(1)
-    group = gl.program_id(2)
-    sequence = sequence_head // HV
-    head = sequence_head % HV
+    plane = gl.program_id(1)
+    first_planes = num_sequences * HV
     if SPLIT:
-        num_groups, rank = _time_groups(
-            cu_seqlens, num_sequences, sequence, HV, V, BT, CUS, NW
-        )
+        if plane < first_planes:
+            sequence = plane // HV
+            head = plane % HV
+            group = plane * 0
+            num_groups = gl.load(sequence_plan + sequence * 2)
+        else:
+            extra = plane - first_planes
+            group = 1 + extra // group_planes
+            head = extra % group_planes % HV
+            sequence, num_groups = _long_sequence(
+                long_plan, sequence_plan, extra % group_planes // HV
+            )
+        rank = gl.load(sequence_plan + sequence * 2 + 1)
     else:
-        num_groups = sequence * 0 + 1
-        rank = sequence * 0
-    if group >= num_groups:
-        return
+        sequence = plane // HV
+        head = plane % HV
+        group = plane * 0
+        num_groups = plane * 0 + 1
+        rank = plane * 0
+    # Group 0 issues its bounds, its plan and its initial state before the
+    # exit test, as an unsplit walk does: behind the plan's round trip the
+    # state load costs a 256 x 16-token prefill of 48 value heads ~20 us.
     begin = gl.load(cu_seqlens + sequence).to(gl.int32)
     length = gl.load(cu_seqlens + sequence + 1).to(gl.int32) - begin
-    chunk_lo, chunk_hi = _walk_group_chunks(gl.cdiv(length, BT), num_groups, group)
     offsets, mask, _, _ = _state_rows(value0, K, V, BV, NW)
-    plane = sequence_head.to(gl.int64) * (V * K)
-    if num_groups > 1:
+    plane = (sequence * HV + head).to(gl.int64) * (V * K)
+    state = cdna4.buffer_load(
+        initial_state + plane, offsets, mask=mask & (group == 0), other=0.0
+    ).to(gl.float32)
+    if group >= num_groups:
+        return
+    chunk_lo, chunk_hi = _walk_group_chunks(gl.cdiv(length, BT), num_groups, group)
+    if group > 0:
         entry_plane = (group * group_planes + rank * HV + head).to(gl.int64)
         state = cdna4.buffer_load(
             group_entry + entry_plane * (V * K), offsets, mask=mask, other=0.0
-        ).to(gl.float32)
-    else:
-        state = cdna4.buffer_load(
-            initial_state + plane, offsets, mask=mask, other=0.0
         ).to(gl.float32)
     state = _walk_chunks(
         state,
@@ -860,9 +894,7 @@ def gluon_gdn_chunk_prefill_gfx950(
         cdna4.buffer_store(state, final_state + plane, offsets, mask=mask)
 
 
-@gluon.jit(
-    launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_sequences",)
-)
+@gluon.jit(launch_metadata=_prefill_launch_metadata)
 def gluon_gdn_chunk_prefill_summary_gfx950(
     w,
     u,
@@ -873,7 +905,8 @@ def gluon_gdn_chunk_prefill_summary_gfx950(
     group_b,
     group_m,
     cu_seqlens,
-    num_sequences,
+    sequence_plan,
+    long_plan,
     HQ: gl.constexpr,
     HV: gl.constexpr,
     K: gl.constexpr,
@@ -881,7 +914,6 @@ def gluon_gdn_chunk_prefill_summary_gfx950(
     BT: gl.constexpr,
     BV: gl.constexpr,
     NW: gl.constexpr,
-    CUS: gl.constexpr,
 ):
     """Summarize one time group of a split walk as ``S_out = S_in M + B``.
 
@@ -890,18 +922,15 @@ def gluon_gdn_chunk_prefill_summary_gfx950(
     maps the state affinely, so a run of chunks composes to ``S_in M + B``.
     Rows [0, V) start at zero and give B; transfer rows [V, V + K) start as
     the identity, read no u, and give M. Group 0 knows its entry, the initial
-    state: it copies it to ``group_entry[0]`` and walks it, value rows only,
-    into ``group_entry[1]``. The last group needs no summary.
+    state, and walks it, value rows only, into ``group_entry[1]``. The last
+    group needs no summary.
     """
     value0 = gl.program_id(0) * BV
     rank_head = gl.program_id(1)
     group = gl.program_id(2)
     if group == 0 and value0 >= V:
         return
-    sequence = _long_sequence(cu_seqlens, num_sequences, rank_head // HV, BT, 4)
-    if sequence < 0:
-        return
-    num_groups, _ = _time_groups(cu_seqlens, num_sequences, sequence, HV, V, BT, CUS, 4)
+    sequence, num_groups = _long_sequence(long_plan, sequence_plan, rank_head // HV)
     if group >= num_groups - 1:
         return
     head = rank_head % HV
@@ -918,7 +947,6 @@ def gluon_gdn_chunk_prefill_summary_gfx950(
             mask=mask,
             other=0.0,
         ).to(gl.float32)
-        cdna4.buffer_store(state, group_entry + group_plane, offsets, mask=mask)
     else:
         state = gl.where(rows[:, None] - V == keys[None, :], 1.0, 0.0)
     state = _walk_chunks(
@@ -965,21 +993,17 @@ def gluon_gdn_chunk_prefill_summary_gfx950(
         )
 
 
-@gluon.jit(
-    launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_sequences",)
-)
+@gluon.jit(launch_metadata=_prefill_launch_metadata)
 def gluon_gdn_chunk_prefill_chain_gfx950(
     group_entry,
     group_b,
     group_m,
-    cu_seqlens,
-    num_sequences,
+    sequence_plan,
+    long_plan,
     HV: gl.constexpr,
     K: gl.constexpr,
     V: gl.constexpr,
-    BT: gl.constexpr,
     BV: gl.constexpr,
-    CUS: gl.constexpr,
 ):
     """Chain group summaries into entry states: ``entry[g + 1] = entry[g] M_g + B_g``.
 
@@ -988,12 +1012,7 @@ def gluon_gdn_chunk_prefill_chain_gfx950(
     """
     NW: gl.constexpr = 4
     rank_head = gl.program_id(1)
-    sequence = _long_sequence(cu_seqlens, num_sequences, rank_head // HV, BT, NW)
-    if sequence < 0:
-        return
-    num_groups, _ = _time_groups(
-        cu_seqlens, num_sequences, sequence, HV, V, BT, CUS, NW
-    )
+    _, num_groups = _long_sequence(long_plan, sequence_plan, rank_head // HV)
     if num_groups <= 2:
         return
     layout: gl.constexpr = gl.amd.AMDMFMALayout(
@@ -1108,10 +1127,11 @@ def launch_gluon_gdn_chunk_prefill_gfx950(
     count ``N`` alone: the prepare grid covers ``ceil(T / 64) + N - 1``
     chunks, which bounds the chunks of any lengths summing to at most ``T``,
     and the walk's grids and group storage bound its time-group split from
-    ``(T, N)``. The kernels read the sequence bounds on device, find their
-    chunks there and decide each sequence's split from the live lengths, so a
-    CUDA graph captured at one ``(T, N)`` replays any bounds of that shape,
-    and a sequence's result is bitwise the same in every shape holding it.
+    ``(T, N)``. A plan kernel reads the sequence bounds on device, numbers
+    the chunks and decides each sequence's split from the live lengths, and
+    the other kernels read the plan, so a CUDA graph captured at one
+    ``(T, N)`` replays any bounds of that shape, and a sequence's result is
+    bitwise the same in every shape holding it.
     Sequences may be empty; rows past the last bound are not read, and their
     output rows are left unwritten.
 
@@ -1167,6 +1187,19 @@ def launch_gluon_gdn_chunk_prefill_gfx950(
     # per sequence at most); the programs past the live chunks exit.
     chunk_capacity = -(-total_tokens // chunk_size) + max(num_sequences - 1, 0)
     device = q.device
+    cus = _num_cus(torch.cuda.current_device())
+    groups, long_sequences = _split_bounds(
+        total_tokens, num_sequences, v_heads, chunk_size
+    )
+    # The plan: the chunk table, then (time groups, long rank) per sequence,
+    # then the long count and the sequence of each long rank; each part starts
+    # 16-byte aligned, so pointer specialization does not vary by batch.
+    plan_sizes = [
+        -(-size // 4) * 4
+        for size in (2 * chunk_capacity, 2 * num_sequences, 1 + long_sequences)
+    ]
+    plan = torch.empty(sum(plan_sizes), device=device, dtype=torch.int32)
+    chunk_table, sequence_plan, long_plan = plan.split(plan_sizes)
 
     qn = torch.empty_like(q, dtype=torch.bfloat16)
     kn = torch.empty_like(k, dtype=torch.bfloat16)
@@ -1180,8 +1213,36 @@ def launch_gluon_gdn_chunk_prefill_gfx950(
     final_state = torch.empty(
         num_sequences, v_heads, value_dim, key_dim, device=device, dtype=torch.float32
     )
+    plan_args = (
+        cu_seqlens,
+        num_sequences,
+        chunk_capacity,
+        long_sequences,
+        chunk_table,
+        sequence_plan,
+        long_plan,
+    )
+    plan_options = dict(
+        HV=v_heads,
+        V=value_dim,
+        BT=chunk_size,
+        CUS=cus,
+        num_warps=1,
+        **extern_compile_options(),
+    )
+    if warm_variants:
+        for split in (False, True):
+            compile_ahead(
+                gluon_gdn_chunk_prefill_plan_gfx950,
+                *plan_args,
+                SPLIT=split,
+                **plan_options,
+            )
     if total_tokens and num_sequences:
-        gluon_gdn_chunk_prefill_prepare_gfx950[(chunk_capacity, v_heads)](
+        gluon_gdn_chunk_prefill_plan_gfx950[(-(-chunk_capacity // 64),)](
+            *plan_args, SPLIT=groups > 1, **plan_options
+        )
+        gluon_gdn_chunk_prefill_prepare_gfx950[(chunk_capacity * v_heads,)](
             q,
             k,
             v,
@@ -1194,7 +1255,7 @@ def launch_gluon_gdn_chunk_prefill_gfx950(
             aqk,
             gcum,
             cu_seqlens,
-            num_sequences,
+            chunk_table,
             HQ=q_heads,
             HV=v_heads,
             D=key_dim,
@@ -1219,8 +1280,12 @@ def launch_gluon_gdn_chunk_prefill_gfx950(
             else (gcum, cu_seqlens, 1)
         ),
         cu_seqlens=cu_seqlens,
+        sequence_plan=sequence_plan,
+        long_plan=long_plan,
         num_sequences=num_sequences,
-        total_tokens=total_tokens,
+        groups=groups,
+        group_planes=long_sequences * v_heads,
+        cus=cus,
         q_heads=q_heads,
         v_heads=v_heads,
         chunk_capacity=chunk_capacity,
@@ -1240,8 +1305,12 @@ def _launch_state_walk(
     summary_args: tuple,
     checkpoint_args: tuple,
     cu_seqlens: torch.Tensor,
+    sequence_plan: torch.Tensor,
+    long_plan: torch.Tensor,
     num_sequences: int,
-    total_tokens: int,
+    groups: int,
+    group_planes: int,
+    cus: int,
     q_heads: int,
     v_heads: int,
     chunk_capacity: int,
@@ -1258,18 +1327,13 @@ def _launch_state_walk(
     time groups: every group is summarized at once, the summaries are chained
     into each group's entry state, and every group is then walked at once.
     Which sequences split, and into how many groups, is decided on device
-    from the lengths (``_time_groups``); the host sizes the grids and the
+    from the lengths (by the plan kernel); the host sizes the grids and the
     group storage from the token extent and the sequence count
     (``_split_bounds``) and picks bit-neutral row blocks from them.
     """
     initial_state = walk_args[6]
     device = initial_state.device
     planes = num_sequences * v_heads
-    cus = _num_cus(torch.cuda.current_device())
-    groups, long_sequences = _split_bounds(
-        total_tokens, num_sequences, v_heads, chunk_size
-    )
-    group_planes = long_sequences * v_heads
     chunk_limited = chunk_capacity // max(num_sequences, 1) // 4 < cus // max(
         group_planes, 1
     )
@@ -1285,7 +1349,6 @@ def _launch_state_walk(
         K=key_dim,
         V=value_dim,
         BT=chunk_size,
-        CUS=cus,
         num_stages=1,
         waves_per_eu=1,
     )
@@ -1298,6 +1361,8 @@ def _launch_state_walk(
             group_entry,
             *checkpoint_args,
             cu_seqlens,
+            sequence_plan,
+            long_plan,
             num_sequences,
             group_planes,
         )
@@ -1327,7 +1392,8 @@ def _launch_state_walk(
                 entry,
                 transfer,
                 cu_seqlens,
-                2,
+                sequence_plan,
+                long_plan,
                 BV=block,
                 NW=4,
                 num_warps=4,
@@ -1338,14 +1404,12 @@ def _launch_state_walk(
             entry,
             entry,
             transfer,
-            cu_seqlens,
-            2,
+            sequence_plan,
+            long_plan,
             HV=v_heads,
             K=key_dim,
             V=value_dim,
-            BT=chunk_size,
             BV=16,
-            CUS=cus,
             num_warps=4,
         )
 
@@ -1355,7 +1419,8 @@ def _launch_state_walk(
     def walk(block: int, group_entry: torch.Tensor) -> None:
         warps = _walk_warps(block, value_dim, groups > 1)
         warps = _WALK_CONFIG.get("warps", warps)
-        gluon_gdn_chunk_prefill_gfx950[(value_dim // block, planes, groups)](
+        walk_planes = planes + (groups - 1) * group_planes
+        gluon_gdn_chunk_prefill_gfx950[(value_dim // block, walk_planes)](
             *walk_kernel_args(group_entry, group_planes),
             SCALE=scale,
             BV=block,
@@ -1391,7 +1456,8 @@ def _launch_state_walk(
         group_b,
         group_m,
         cu_seqlens,
-        num_sequences,
+        sequence_plan,
+        long_plan,
         BV=summary_block,
         NW=4,
         num_warps=4,
@@ -1402,14 +1468,12 @@ def _launch_state_walk(
             group_entry,
             group_b,
             group_m,
-            cu_seqlens,
-            num_sequences,
+            sequence_plan,
+            long_plan,
             HV=v_heads,
             K=key_dim,
             V=value_dim,
-            BT=chunk_size,
             BV=16,
-            CUS=cus,
             num_warps=4,
         )
     walk(split_block, group_entry)

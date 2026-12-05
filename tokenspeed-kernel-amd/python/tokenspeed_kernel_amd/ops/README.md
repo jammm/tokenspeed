@@ -3640,15 +3640,19 @@ long sequences use the KDA time-group split (summary, chain, walk).
 
 #### Planning from the shape, deciding on device
 
-The prepare grid covers `ceil(T / 64) + N - 1` chunks, which bounds the
-chunks of any lengths summing to at most `T`. Each program finds its
-`(sequence, local chunk)` by scanning the bounds in blocks of 64 sequences
-(two vector loads for serving batches); every wave holds a copy of the
-block, so the scan's prefix sum and reductions stay inside a wave (spread
-over the waves they exchange through LDS: 15 us of a 4 x 1024-token prefill
-of 48 value heads). Programs past the live chunks exit. Chunks are counted
-from each sequence's own start, as before, so padding never moves a chunk
-boundary.
+A one-program-per-64-chunks plan kernel reads the bounds on device and
+writes the launch's plan: the `(sequence, local chunk)` of every packed chunk
+(sequence -1 past the live ones) and, when the shape can split, each
+sequence's time groups and long rank and the sequence of each long rank. Its
+grid is `ceil((ceil(T / 64) + N - 1) / 64)`; a lane holds one chunk slot,
+the bounds are read a lane per sequence in blocks of 64 and the block's
+chunk ends broadcast to every lane, which counts the sequences ending at or
+before its slot. The prepare grid covers `ceil(T / 64) + N - 1` chunks, which
+bounds the chunks of any lengths summing to at most `T`, head-major, so the
+programs past the live chunks come last; each reads its chunk from the plan
+with two scalar loads, as main's host chunk index is read, and those past
+the live chunks exit. Chunks are counted from each sequence's own start, as
+before, so padding never moves a chunk boundary.
 
 Whether a sequence splits into time groups, and into how many, is decided
 per sequence on device: a sequence of at least 24 chunks gets
@@ -3661,16 +3665,35 @@ that holds it: an unpadded eager forward, a bucket-padded one and a graph
 replay agree bit for bit. The host only bounds the split from `(T, N)` to
 size the grids and the group storage (`_split_bounds`); the storage is
 indexed by the rank among long sequences, so it holds at most
-`CUs // 4 // HV` of them. Programs past a sequence's groups exit. The row
-block of the walk still follows `(T, N)`; it changes which programs compute
-a value row, not its arithmetic. A walk that may split takes half-height
-row blocks only while the half blocks of every plane (sequence, value
-head) fit the CUs: each plane walks at least one group, so past that the
-extra programs queue instead of filling idle CUs. A shape that can hold a
-split costs a 4 x 1024-token prefill whose sequences do not split about
-10 us over one that cannot (Qwen3.8-Flash-Next TP1, 48 value heads, 246
-against 235 us on MI350X): the grids of groups that exit and the empty
-summary and chain launches.
+`CUs // 4 // HV` of them. The walk's planes are group 0 of every (sequence,
+value head), from its initial state, then groups 1 and up of each long rank;
+the summary and chain programs are (long rank, value head) planes. Programs
+past the long sequences or a sequence's groups exit after two or three
+scalar loads of the plan. The row block of the walk still follows `(T, N)`;
+it changes which programs compute a value row, not its arithmetic. A walk
+that may split takes half-height row blocks only while the half blocks of
+every plane (sequence, value head) fit the CUs: each plane walks at least
+one group, so past that the extra programs queue instead of filling idle
+CUs.
+
+Measured against a host-computed chunk index (Qwen3.8-Flash-Next TP1, 48
+value heads, BF16 state, graph replay, cold L2, MI350X), the prepare kernel
+reading the plan matches it. Programs that scanned the bounds themselves
+cost 5 us of a 16 x 256-token prefill (a vector load, a wave prefix sum and
+reductions on each program's critical path, against two scalar loads) and
+380 us of a 256 x 16-token one; programs past the live chunks cost 3-7 us
+more interleaved with live ones (chunk-major grid) than after them. A walk
+whose group-0 programs load their initial state only after the plan's
+scalar round trip cost the 256 x 16-token prefill 20 us. What device
+planning still pays is kernel boundaries: one costs 2.3 us in a replayed
+graph even for an empty kernel (and the branches of a forked capture run one
+after the other), the plan kernel 4-6 us with its cold read of the bounds,
+and a shape that can hold a split (from about 3000 tokens at 48 value heads)
+launches the summary and chain kernels even when no sequence splits,
+3-5 us together. A 4 x 1024, 8 x 512 or 16 x 256-token prefill therefore
+takes 221, 227 and 225 us against 213, 215 and 210 us with a host chunk
+index; one sequence of 4096, 16384 or 65536 tokens 275, 965 and 3783 us
+against 278, 985 and 3974 us, and 256 x 16 tokens 774 against 767 us.
 
 ### KDA chunked prefill (gfx950 / gfx1250)
 
