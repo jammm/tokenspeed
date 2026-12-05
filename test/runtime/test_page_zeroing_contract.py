@@ -13,6 +13,7 @@ import sys
 import types
 
 import pytest
+import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -20,14 +21,15 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=15, suite="runtime-1gpu")
 
 
-class _DefaultStream:
+class _Stream:
     """Records the streams it was asked to wait on, in call order."""
 
-    def __init__(self, trace):
+    def __init__(self, name, trace):
+        self.name = name
         self._trace = trace
 
     def wait_stream(self, stream):
-        self._trace.append(("wait", stream))
+        self._trace.append((self.name, "waits on", stream.name))
 
 
 def _as_lists(pages):
@@ -47,8 +49,8 @@ class TestZeroCachePagesContractTest:
             token_to_kv_pool=pool,
             draft_token_to_kv_pool=draft_pool,
             device="cpu",
-            default_stream=_DefaultStream(trace),
-            execution_stream="execution-stream",
+            default_stream=_Stream("default", trace),
+            execution_stream=_Stream("execution", trace),
             _cache_runtime_contract=types.SimpleNamespace(
                 group_specs=tuple(
                     types.SimpleNamespace(group_id=group_id, shard_count=1)
@@ -74,11 +76,13 @@ class TestZeroCachePagesContractTest:
         assert (ModelExecutor.zero_cache_pages(fake, [])) is None
         assert (trace) == ([]), "an empty list places no fence either"
 
-    def test_zeroing_orders_itself_behind_the_execution_stream(self):
-        # The pages' previous owner may still be writing them from a forward
-        # in flight on the execution stream: the default stream waits on it
-        # before the pool touches a byte, and the function places that wait
-        # itself rather than relying on a caller-side fence.
+    def test_zeroing_orders_itself_behind_the_default_stream(self):
+        # The zeroing runs on the execution stream, behind the forwards in
+        # flight there (the pages' previous owner may still be writing them),
+        # and waits for the plan's store fence and copies on the default
+        # stream before the pool touches a byte. The function places that
+        # wait itself rather than relying on a caller-side fence, and the
+        # default stream never waits on the execution stream here.
         from tokenspeed.runtime.execution.model_executor import ModelExecutor
 
         trace = []
@@ -88,7 +92,34 @@ class TestZeroCachePagesContractTest:
         )
         fake = self._fake(pool, None, trace)
         assert (ModelExecutor.zero_cache_pages(fake, [4, 5])) is None
-        assert (trace) == ([("wait", "execution-stream"), ("zero", [4, 5])])
+        assert (trace) == ([("execution", "waits on", "default"), ("zero", [4, 5])])
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_zeroing_launches_on_the_execution_stream(self):
+        # On a device the pool's kernels go to the execution stream (not the
+        # current, default stream) and the returned event is recorded there.
+        from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+        seen = []
+        execution = torch.cuda.Stream()
+        page = torch.ones(1024, device="cuda")
+
+        def zero_pages(page_ids):
+            seen.append(torch.cuda.current_stream())
+            page.zero_()
+
+        pool = types.SimpleNamespace(requires_page_zeroing=True, zero_pages=zero_pages)
+        fake = self._fake(pool, None, [])
+        fake.device = "cuda"
+        fake.device_module = torch.cuda
+        fake.default_stream = torch.cuda.default_stream()
+        fake.execution_stream = execution
+        with torch.cuda.stream(fake.default_stream):
+            done = ModelExecutor.zero_cache_pages(fake, [4, 5])
+            assert torch.cuda.current_stream() == fake.default_stream
+        assert seen == [execution]
+        done.synchronize()
+        assert int(page.count_nonzero()) == 0
 
     def test_pure_attention_pool_ignores_page_reuse_list(self):
         # No zero_pages and not flagged as state-aliasing -> skip, no raise.

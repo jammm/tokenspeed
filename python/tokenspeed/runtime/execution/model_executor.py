@@ -2736,16 +2736,22 @@ class ModelExecutor:
     def zero_cache_pages(self, pages: Mapping[str, Sequence[int]] | Sequence[int]):
         """Clear newly owned pages and return a CUDA completion event when needed.
 
-        Runs on ``default_stream``, ordered behind the forwards in flight on
-        ``execution_stream``: the pages' previous owner may still be writing
-        them. The plan's later work on the default stream (the load-backs'
-        start event, the remote prefill's fence) inherits the order; the next
-        forward's prologue waits on the default stream and so runs after the
-        zeroing.
+        Runs on ``execution_stream``, behind the forwards in flight there (the
+        pages' previous owner may still be writing them) and behind the plan's
+        earlier work on ``default_stream`` (the stores' fence, the block
+        copies), which the zeroing waits for. The next forward follows it in
+        stream order. The plan's later work on the default stream (the
+        load-backs, the landing fences) already waits on the execution stream.
+
+        Not on the default stream: there it would first wait on the execution
+        stream, and that wait stays pending in another hardware queue while
+        the forward in flight runs. On ROCm (measured on gfx950) such a wait
+        slows every launch of the running decode graph, by about 15% of the
+        cycle in each round that grants a page.
         """
         if not pages:
             return None
-        self.default_stream.wait_stream(self.execution_stream)
+        self.execution_stream.wait_stream(self.default_stream)
 
         if isinstance(pages, Mapping):
             # Group-keyed requests carry scheduler (virtual) IDs; pools and the
@@ -2783,7 +2789,15 @@ class ModelExecutor:
                 )
             return False
 
-        with nvtx_range("zero_cache_pages", color="purple"):
+        on_device = torch.device(self.device).type in {"cuda", "npu"}
+        with (
+            nvtx_range("zero_cache_pages", color="purple"),
+            (
+                self.device_module.stream(self.execution_stream)
+                if on_device
+                else contextlib.nullcontext()
+            ),
+        ):
             sanitized = sanitize(self.token_to_kv_pool, pages)
             draft_pool = self.draft_token_to_kv_pool
             if draft_pool is not None and getattr(
@@ -2806,12 +2820,10 @@ class ModelExecutor:
                     }
                 if draft_pages:
                     sanitized = sanitize(draft_pool, draft_pages) or sanitized
-        if not sanitized:
-            return None
-        if torch.device(self.device).type not in {"cuda", "npu"}:
+        if not sanitized or not on_device:
             return None
         done = self.device_module.Event()
-        done.record(self.default_stream)
+        done.record(self.execution_stream)
         return done
 
     def complete_pending_drafting(self) -> None:
