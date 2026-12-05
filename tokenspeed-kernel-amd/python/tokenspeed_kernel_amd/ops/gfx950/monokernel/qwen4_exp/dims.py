@@ -381,7 +381,8 @@ class QsaDims(Dims):
                 f"than {INDEX_COMPRESS * GRID // 8 * SELECT_CHUNK}"
             )
         if 2 * self.merge_tasks > 96:
-            # Q6's tasks of 2 rows fit on the CTAs before C1's (layer.C1_BASE).
+            # Q6's tasks of 2 rows (qsa.MERGE_ROWS) fit on the CTAs before
+            # C1's (layer.C1_BASE).
             reasons.append(f"{self.heads} query heads: Q6 tasks exceed CTAs 0-95")
         return reasons
 

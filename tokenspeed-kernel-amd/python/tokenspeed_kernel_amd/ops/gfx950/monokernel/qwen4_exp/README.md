@@ -133,7 +133,7 @@ functions derive them from the dimensions).
 | `q3` | `qsa.py` | 256 | 0 | Block scores `sum_h relu(q_h . k_b)` of a run of blocks. The rows come in groups of up to 4 rows of a request: a group's 16 index heads are the rows of one MFMA, which reads each compressed-key tile once for them. The blocks of all groups are one sequence that the tasks share out evenly, so a task's run lies in one group or crosses into the next ones, and every CTA streams the same number of keys whatever the requests' lengths. A task keeps two key tiles in flight. Only the requests with more complete blocks than `TOPK_BLOCKS` have blocks to score. |
 | `q4` | `qsa.py` | 8; 32 per row | 20 | The top `TOPK_BLOCKS` blocks of the row, one task per chunk of `SELECT_CHUNK` blocks of the longest context (`QsaDims.max_blocks`: 262144 positions; the Qwen4-35B-A3B checkpoint's 1048576): up to four 8-bit radix passes over the chunk's keys in LDS. In a context of more than one chunk, the chunks of a row run each pass together: each publishes its digit counts and takes the digit from the sum of every chunk's counts, then publishes its own selected blocks at their places in the selection. A chunk past the row's blocks does nothing. |
 | `q5` | `qsa.py` | 64 per row | 68 | Attention of one KV head over one of 32 splits of 128 tokens (BF16 MFMAs; an FP8 cache's K / V widen to BF16). Publishes `acc / l` and the base-2 LSE. A split past the attended tokens does nothing. The tasks are split-major: split `s` of every row comes before split `s + 1`. Past 4 rows, the tasks run in rounds; the later rounds hold the high splits. |
-| `q6` | `qsa.py` | 48; 32 per row, up to 2 rows | 0 | The LSE merge of 128 dims of a head over the used splits, then the output gate. Publishes the result as BF16. Past 2 rows, a task also merges the same dims of the further rows. |
+| `q6` | `qsa.py` | 48; 32 per row, up to 4 rows | 0; 224 past 3 rows | The LSE merge of 128 dims of a head over the used splits, then the output gate. Publishes the result as BF16. It runs the rows of tasks at once that fit on the CTAs C1 does not use (`qsa.merge_rows`: 4, or 2 with 24 heads); past them, a task also merges the same dims of the further rows. |
 | `w1` | `warm.py` | 28, past 2 rows | 0 | Reads the next layer's late first-projection weights (`layer.late_weights`) into the memory-side cache. |
 | `c1` | `out_proj.py` | 160; 128 | 96 (a Qwen4-35B-A3B Gated DeltaNet layer: 64) | The output projection of 16 hidden columns, then the gated residual combine of the 4 streams. |
 | `m3` | `moe.py` | 65; 33 (twice past 2 rows) | 28 | Router logits of 8 experts each, for every row or (past 2 rows) for 2 rows. The last block of experts is the shared expert gate. |
@@ -321,10 +321,17 @@ the crossover is near 12 rows.
 - The mix stage's low-rank poll skips the waves whose groups repeat the last
   group (6 of the 16 groups).
 - `q5` merges the launch's own tokens (from the mailbox) into its K / V
-  tiles. Their rows go through LDS once and load in the tiles' layouts; a
-  per-token register reduction and layout conversion each cost an LDS round
-  trip and spilled about 70 registers (q5 took 12 instead of 4 us at 4
-  rows). The q / k / v polls read pairs, one load per pair.
+  tiles. Their rows go through LDS once; a per-token register reduction
+  and layout conversion each cost an LDS round trip and spilled about 70
+  registers (q5 took 12 instead of 4 us at 4 rows). The q / k / v polls
+  read pairs, one load per pair.
+- `q5`'s K / V tiles stay packed in 64-bit words (4 BF16 or 8 FP8 values)
+  from the cache gather to LDS, and each column's own token comes from one
+  LDS gather and one select per word. A wave's instructions are the time
+  here (about 10 ns each with 8 waves a CU): a select per value and token
+  of the chain was 512 selects a wave, plus the unpack and repack of 128
+  values (the merge took 8.4 instead of 1.3 us at a chain of 4; the QSA
+  layer was 9 us slower at 4 rows).
 - `m4`'s routing is on the critical path: no routed weight load can issue
   before it. Wave `r` picks row `r`'s top 10 of all 512 keys in inline
   assembly (a DPP wave maximum per rank); the other waves skip it. A row
@@ -342,8 +349,12 @@ the crossover is near 12 rows.
   inject logits run one row per task, so the rows' norms run on different
   CTAs.
 - The state stages (`p2`, `b3`, `q2` to `q6`) run one task per row and use
-  `schedule.row_task`. Past 2 rows, a `q6` task runs several rows' tasks
-  in turn, so `q6` stays on the CTAs before C1's.
+  `schedule.row_task`. `q6` stays off C1's CTAs, whose weights stream
+  meanwhile: it runs the rows of tasks at once that fit on the other CTAs
+  (4 rows of 32 tasks on CTAs 224 to 95), and a task runs the further
+  rows' tasks in turn. Each turn costs about 2.7 us: 2 rows of tasks at
+  once took 5.5 us longer at 4 rows and 11 us at 8 rows than every row at
+  once would.
 - The launchers take the lengths, the page tables, and the state pages once a
   request (`[rows // chain]`), and the positions, tokens, and output rows once
   a row. `qsa.Cache.row` and `ple.Step.row` point at the row's request;

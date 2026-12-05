@@ -147,11 +147,19 @@ TILE = gl.constexpr(16)
 SPLIT_TOKENS = gl.constexpr(128)
 ATTN_TASKS = gl.constexpr(64)  # KV_HEADS * SPLITS
 assert int(SPLITS) * int(SPLIT_TOKENS) >= int(COMPRESS) * (int(TOPK_BLOCKS) + 1) - 1
-# Q6 runs at most this many rows of merge tasks at once. Its tasks then fit
-# on the CTAs before C1's, so C1's weights stream while Q6 runs. A task of a
-# plan with more rows merges one task of each further row too.
+# Q6 runs at least this many rows of merge tasks at once (see merge_rows).
 MERGE_ROWS = 2
 QK_SCALE = gl.constexpr(0.09016844005556021)  # HEAD ** -0.5 * log2(e)
+
+
+def merge_rows(dims: QsaDims, rows: int) -> int:
+    """The rows of merge tasks Q6 runs at once: those whose tasks fit on the
+    CTAs C1 does not run on (2 rows fit before C1's), so C1's weights stream
+    while Q6 runs. A task of a plan with more rows merges one task of each
+    further row too, in turn: each turn is a hop of the launch's chain."""
+    return min(
+        rows, max(MERGE_ROWS, (_dims.GRID - dims.column_tasks) // dims.merge_tasks)
+    )
 
 
 def regions(dims: QsaDims) -> tuple[tuple[str, int], ...]:
@@ -230,7 +238,7 @@ def stages(
         ),
         Stage(
             "q6",
-            dims.merge_tasks * min(rows, MERGE_ROWS),
+            dims.merge_tasks * merge_rows(dims, rows),
             q6,
             reads=("part", "lse", "qp"),
             writes=("obf",),
@@ -1327,7 +1335,9 @@ def attention_stage(mb, task, tok, cache, CHAIN: gl.constexpr, STAGE: gl.constex
     if task % SPLITS < used_splits(cache):
         kv = _attention_issue(mb, task, tok, cache)
         gl.amd.hint.sched_barrier()
-        _attention_finish(mb, task, tok, kv, CHAIN, STAGE)
+        _attention_finish(
+            mb, task, tok, kv, cache.k_cache.dtype.element_ty, CHAIN, STAGE
+        )
     # The next stage on this CTA issues its weight loads after every wave's
     # stores here. Else the late waves' stores queue behind those loads, and
     # Q6 waits about 10 us for them (4 rows).
@@ -1335,10 +1345,11 @@ def attention_stage(mb, task, tok, cache, CHAIN: gl.constexpr, STAGE: gl.constex
 
 
 @gluon.constexpr_function
-def _attention_layouts(nw):
+def _attention_layouts(nw, word=1):
     """(qk MFMA, pv MFMA, K operand, V operand, K load, V load) layouts of
-    Q5. The loads give each lane 16 consecutive dims of a token: a token's
-    row of a head is one contiguous run across 16 lanes."""
+    Q5. The loads give each lane 16 consecutive dims of a token, ``word``
+    of them to an element: a token's row of a head is one contiguous run
+    across 16 lanes."""
     qk_mma = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, nw]
     )
@@ -1350,20 +1361,23 @@ def _attention_layouts(nw):
         pv_mma,
         gl.DotOperandLayout(1, qk_mma, 8),
         gl.DotOperandLayout(1, pv_mma, 4),
-        gl.BlockedLayout([16, 1], [16, 4], [1, nw], [0, 1]),
-        gl.BlockedLayout([1, 16], [4, 16], [nw, 1], [1, 0]),
+        gl.BlockedLayout([16 // word, 1], [16, 4], [1, nw], [0, 1]),
+        gl.BlockedLayout([1, 16 // word], [4, 16], [nw, 1], [1, 0]),
     )
 
 
 @gluon.constexpr_function
-def _attention_smem_layouts():
+def _attention_smem_layouts(word=1):
     """LDS layouts of Q5's K ``[HEAD, BN]`` and V ``[BN, HEAD]`` tiles: K's
     16-byte chunks swizzled by token, V's rows padded, so the MFMA operand
-    reads hit distinct banks."""
+    reads hit distinct banks. ``word`` elements to a stored element give the
+    same bytes at the same addresses."""
     return (
-        gl.SwizzledSharedLayout(vec=8, per_phase=1, max_phase=16, order=[0, 1]),
+        gl.SwizzledSharedLayout(vec=8 // word, per_phase=1, max_phase=16, order=[0, 1]),
         gl.PaddedSharedLayout.with_identity_for(
-            [[int(HEAD), 16]], [int(SPLIT_TOKENS), int(HEAD)], [1, 0]
+            [[int(HEAD) // word, 16 // word]],
+            [int(SPLIT_TOKENS), int(HEAD) // word],
+            [1, 0],
         ),
     )
 
@@ -1374,9 +1388,9 @@ def _attention_issue(mb, task, tok, cache):
 
     Returns ``(keys [HEAD, BN], values [BN, HEAD], valid, the launch masks
     and the positions of the keys and of the values, and the position of the
-    request's first token in this launch)``, in the load layouts and the
-    cache dtype. The entries of the tokens of this launch are zero (they
-    come from the mailbox).
+    request's first token in this launch)``, in the load layouts, the cache's
+    elements packed in 64-bit words along ``HEAD``. The entries of the tokens
+    of this launch are zero (they come from the mailbox).
     """
     g = task // SPLITS
     s = task % SPLITS
@@ -1385,8 +1399,9 @@ def _attention_issue(mb, task, tok, cache):
     nsel = gl.minimum(complete, TOPK_BLOCKS)
     n = COMPRESS * nsel + (L + 1 - COMPRESS * complete)
     first = s * SPLIT_TOKENS
-    k_load: gl.constexpr = _attention_layouts(gl.num_warps())[4]
-    v_load: gl.constexpr = _attention_layouts(gl.num_warps())[5]
+    WORD: gl.constexpr = 64 // cache.k_cache.dtype.element_ty.primitive_bitwidth
+    k_load: gl.constexpr = _attention_layouts(gl.num_warps(), WORD)[4]
+    v_load: gl.constexpr = _attention_layouts(gl.num_warps(), WORD)[5]
     BN: gl.constexpr = SPLIT_TOKENS
 
     # Token slots in the K (columns) and V (rows) load layouts.
@@ -1413,23 +1428,27 @@ def _attention_issue(mb, task, tok, cache):
     slot_v, ok_v, cur_v, pos_v = _attend_tokens(
         bv, L, tok, jv, n, nsel, complete, cache
     )
-    dk = gl.arange(0, HEAD, gl.SliceLayout(1, k_load))
-    dv = gl.arange(0, HEAD, gl.SliceLayout(0, v_load))
-    keys = gl.load(
-        cache.k_cache + g * HEAD + slot_k[None, :] * cache.kv_stride + dk[:, None],
-        mask=(ok_k & ~cur_k)[None, :],
-        other=0.0,
-    )
+    # The tiles stay packed, WORD cache elements to a 64-bit word, from the
+    # gather to LDS: a lane's 16 BF16 dims of a token are 4 words
+    # rather than 16 registers, and nothing unpacks or repacks them.
+    # A word's address is its first element's (a row may start at any
+    # element: the slot stride is the cache's).
+    words: gl.constexpr = gl.pointer_type(gl.uint64)
+    dk = WORD * gl.arange(0, HEAD // WORD, gl.SliceLayout(1, k_load))
+    dv = WORD * gl.arange(0, HEAD // WORD, gl.SliceLayout(0, v_load))
+    k_at = cache.k_cache + g * HEAD + slot_k[None, :] * cache.kv_stride + dk[:, None]
+    v_at = cache.v_cache + g * HEAD + slot_v[:, None] * cache.kv_stride + dv[None, :]
+    keys = gl.load(k_at.to(words, bitcast=True), mask=(ok_k & ~cur_k)[None, :], other=0)
     values = gl.load(
-        cache.v_cache + g * HEAD + slot_v[:, None] * cache.kv_stride + dv[None, :],
-        mask=(ok_v & ~cur_v)[:, None],
-        other=0.0,
+        v_at.to(words, bitcast=True), mask=(ok_v & ~cur_v)[:, None], other=0
     )
     return keys, values, ok_k, cur_k, pos_k, cur_v, pos_v, L - tok
 
 
 @gluon.jit
-def _attention_finish(mb, task, tok, kv, CHAIN: gl.constexpr, STAGE: gl.constexpr):
+def _attention_finish(
+    mb, task, tok, kv, kv_dtype: gl.constexpr, CHAIN: gl.constexpr, STAGE: gl.constexpr
+):
     """Q5 task ``task`` after :func:`_attention_issue`: poll q and the k / v of
     the request's tokens in this launch (rows ``-tok .. 0`` from this one),
     attend, publish the split's output and LSE."""
@@ -1449,10 +1468,11 @@ def _attention_finish(mb, task, tok, kv, CHAIN: gl.constexpr, STAGE: gl.constexp
     k_layout: gl.constexpr = _attention_layouts(nw)[2]
     p_layout: gl.constexpr = gl.DotOperandLayout(0, pv_mma, 4)
     v_layout: gl.constexpr = _attention_layouts(nw)[3]
-    k_load: gl.constexpr = _attention_layouts(nw)[4]
-    v_load: gl.constexpr = _attention_layouts(nw)[5]
     BN: gl.constexpr = SPLIT_TOKENS
-    kv_dtype: gl.constexpr = keys.dtype
+    WORD: gl.constexpr = 64 // kv_dtype.primitive_bitwidth
+    WORDS: gl.constexpr = HEAD // WORD
+    k_load: gl.constexpr = _attention_layouts(nw, WORD)[4]
+    v_load: gl.constexpr = _attention_layouts(nw, WORD)[5]
 
     # q of the GROUP heads of the KV head (rows GROUP .. 15 are zero), and k, v of
     # the tokens of the request in the launch ([token, HEAD]). Token u is row
@@ -1482,33 +1502,44 @@ def _attention_finish(mb, task, tok, kv, CHAIN: gl.constexpr, STAGE: gl.constexp
     q_rows = gl.arange(0, 16, gl.SliceLayout(1, q.type.layout))[:, None]
     q = gl.where(q_rows < GROUP, q, 0.0).to(gl.bfloat16)
     q = gl.convert_layout(q, q_layout)
-    # The tokens' k and v go through LDS once; each token's row then loads
-    # in the layout it merges into, in the cache dtype: Q2 published each k
-    # rounded to it, and each v rounds here as Q2 wrote it (an FP8 E4M3
-    # cache at unit scale holds values that BF16 represents exactly).
+    # The tokens' k and v go through LDS once, in the cache dtype: Q2
+    # published each k rounded to it, and each v rounds here as Q2 wrote it
+    # (an FP8 E4M3 cache at unit scale holds values that BF16 represents
+    # exactly).
     line: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     tok_k = gl.allocate_shared_memory(kv_dtype, [NP * HEAD], line)
     tok_v = gl.allocate_shared_memory(kv_dtype, [NP * HEAD], line)
     tok_k.store(gl.reshape(_bf16_values(got_k).to(kv_dtype), [NP * HEAD]))
     tok_v.store(gl.reshape(_bf16_values(got_v).to(kv_dtype), [NP * HEAD]))
     gl.barrier()
-    # Each column's token of this launch (-1: from the cache).
-    tok_col = gl.where(cur_k, pos_k - start, -1)
-    for t in gl.static_range(N):
-        k_t = tok_k.slice(t * HEAD, HEAD).load(gl.SliceLayout(1, k_load))
-        keys = gl.where((tok_col == t)[None, :], k_t[:, None], keys)
-    tok_row = gl.where(cur_v, pos_v - start, -1)
-    for t in gl.static_range(N):
-        v_t = tok_v.slice(t * HEAD, HEAD).load(gl.SliceLayout(0, v_load))
-        values = gl.where((tok_row == t)[:, None], v_t[None, :], values)
+    # Each column's token of this launch replaces the column: one LDS gather
+    # of its packed row and one select per register, whatever the chain.
+    own_k = tok_k.reinterpret(
+        gl.uint64, [WORDS, NP], gl.SwizzledSharedLayout(1, 1, 1, [0, 1])
+    )
+    own_v = tok_v.reinterpret(
+        gl.uint64, [NP, WORDS], gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    )
+    tok_col = pos_k - start
+    in_k = cur_k & (tok_col >= 0) & (tok_col < N)
+    at_k = gl.where(in_k, tok_col, 0)[None, :] + gl.zeros_like(keys).to(gl.int32)
+    keys = gl.where(in_k[None, :], own_k.gather(at_k, 1), keys)
+    tok_row = pos_v - start
+    in_v = cur_v & (tok_row >= 0) & (tok_row < N)
+    at_v = gl.where(in_v, tok_row, 0)[:, None] + gl.zeros_like(values).to(gl.int32)
+    values = gl.where(in_v[:, None], own_v.gather(at_v, 0), values)
     # The gathered tiles reach the MFMA layouts through LDS in the cache
     # dtype (the gathers read whole rows; the operand layouts' 8-byte
     # pieces of 16 tokens would not), and widen to BF16 there, as the
     # regular sparse kernel reads an FP8 cache.
-    k_smem_layout: gl.constexpr = _attention_smem_layouts()[0]
-    v_smem_layout: gl.constexpr = _attention_smem_layouts()[1]
-    k_smem = gl.allocate_shared_memory(kv_dtype, [HEAD, BN], k_smem_layout, keys)
-    v_smem = gl.allocate_shared_memory(kv_dtype, [BN, HEAD], v_smem_layout, values)
+    k_smem_layout: gl.constexpr = _attention_smem_layouts(1)[0]
+    v_smem_layout: gl.constexpr = _attention_smem_layouts(1)[1]
+    k_packed: gl.constexpr = _attention_smem_layouts(WORD)[0]
+    v_packed: gl.constexpr = _attention_smem_layouts(WORD)[1]
+    k_smem = gl.allocate_shared_memory(gl.uint64, [WORDS, BN], k_packed, keys)
+    v_smem = gl.allocate_shared_memory(gl.uint64, [BN, WORDS], v_packed, values)
+    k_smem = k_smem.reinterpret(kv_dtype, [HEAD, BN], k_smem_layout)
+    v_smem = v_smem.reinterpret(kv_dtype, [BN, HEAD], v_smem_layout)
     gl.barrier()
     k_op = k_smem.load(k_layout).to(gl.bfloat16)
     scores = gl.zeros([16, BN], gl.float32, qk_mma)
@@ -1602,6 +1633,7 @@ __all__ = [
     "SCORE_TASKS",
     "Weights",
     "attention_stage",
+    "merge_rows",
     "merge_stage",
     "projection_stage",
     "prologue_stage",

@@ -247,9 +247,12 @@ def qsa_plan(
     plan runs the stages up to Q2 only: every row writes its K / V and, when
     accepted, its index key (``launch_gluon_qwen4_exp_qsa_layer_gfx950``).
     """
-    # Q6 takes the CTAs before C1's (at most qsa.MERGE_ROWS rows of tasks):
-    # C1's weights then stream while Q6 runs.
+    # Q6 takes the CTAs before C1's, and wraps to those after C1's when it
+    # runs more rows of tasks at once than fit there (qsa.merge_rows): C1's
+    # weights then stream while Q6 runs.
+    merges = dims.merge_tasks * qsa.merge_rows(dims, rows)
     assert dims.merge_tasks * qsa.MERGE_ROWS <= C1_BASE
+    assert merges <= GRID - dims.column_tasks
     attention = qsa.stages(
         {
             "q1": 28,
@@ -257,7 +260,7 @@ def qsa_plan(
             "q3": 0,
             "q4": 20,
             "q5": 68,
-            "q6": 0,
+            "q6": (C1_BASE - max(merges, C1_BASE)) % GRID,
         },
         rows,
         chain,
