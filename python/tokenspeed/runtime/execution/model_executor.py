@@ -964,12 +964,12 @@ class ModelExecutor:
         )
 
         # Two streams, named once. `default_stream` is the forward thread's
-        # own: page zeroing runs here, and the cache ops take it by name for
-        # their fences and start events. `execution_stream` carries the model
-        # launches and the runtime-state writes. Dependencies between them are
-        # placed by the consumer: each forward waits on the default stream in
-        # its prologue; zeroing and write-back wait on the execution stream
-        # themselves.
+        # own: the cache ops take it by name for their fences and start
+        # events. `execution_stream` carries the model launches, the
+        # runtime-state writes and page zeroing. Dependencies between them
+        # are placed by the consumer: each forward and each zeroing waits on
+        # the default stream first; write-back waits on the execution stream
+        # itself.
         self.default_stream = self.device_module.default_stream(self.device)
         self.execution_stream = self.device_module.Stream()
         # Throttles the mm_timing line inside execute_forward_op; the
