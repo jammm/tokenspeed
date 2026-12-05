@@ -156,8 +156,14 @@ def _capture(backend, bucket, batch_sizes, forward, dummy):
     """
     from tokenspeed.runtime.execution.forward_batch_info import CaptureHiddenMode
     from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
 
     owner = object.__new__(PrefillGraph)
+    owner.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
     owner._narrowing = None
     owner.config = SimpleNamespace(
         global_rank=1,
@@ -167,7 +173,7 @@ def _capture(backend, bucket, batch_sizes, forward, dummy):
         prefill_graph_capture_batch_sizes=batch_sizes,
     )
     owner.disable = False
-    owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None
+    owner.coordinated_dp_size, owner.num_warmup, owner._pool = 1, 1, None
     owner.capture_buckets, owner.decoder_buckets = [bucket], []
     owner._handoff_storage, owner._outputs = {}, None
     owner._captures = {}

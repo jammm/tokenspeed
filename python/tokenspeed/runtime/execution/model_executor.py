@@ -497,17 +497,17 @@ class ModelExecutorConfig:
     # Sleep/wake (--enable-memory-saver): decode CUDA graphs are captured into
     # the memory saver's ``cuda_graph`` region so a release can free them.
     enable_memory_saver: bool
+    # Whether the attention-DP ranks' forwards are kept in step each round
+    # (Mapping.requires_forward_coordination). Ranks that are not advance
+    # independently: their decode and prefill graphs follow the rank's own
+    # batch (coordinated_dp_size). Selects the graph paths, so it is explicit.
+    requires_forward_coordination: bool
     enable_nan_detection: bool = False
     disable_autotune: bool = False
     enable_cudagraph_gc: bool = False
 
     # ====== DP =========
     data_parallel_size: int = 1
-    # Whether the attention-DP ranks' forwards are kept in step each round
-    # (Mapping.requires_forward_coordination). Ranks that are not advance
-    # independently: their decode and prefill graphs follow the rank's own
-    # batch (coordinated_dp_size).
-    requires_forward_coordination: bool = False
     attention_tp_size: int = 1
     # MoE TP x EP group size; with attention_tp_size it tells whether each
     # rank's MegaMoE input is its attention-DP group's whole batch

@@ -620,7 +620,14 @@ class TestPrefillGraphSharedOutputs:
             out[: x.shape[0] // 2] += h[: x.shape[0] // 2] + 1.0
             return out, a @ w2
 
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
         graph = PrefillGraph.__new__(PrefillGraph)
+        graph.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
         graph.num_warmup, graph._pool, graph._ctx = 2, None, None
         graph.capture_buckets, graph.decoder_buckets = [8, 16], []
         graph._narrowing, graph._outputs, graph._handoff_storage = None, None, {}

@@ -68,7 +68,7 @@ def _runner(
     capture_bs: list[int],
     disable_padding: bool = False,
     verify_width: int = 1,
-    coordinated: bool = True,
+    coordinated: bool,
 ):
     # Avoid constructing model/cache/GPU resources; exercise the real routing
     # methods with the runner state those methods read.
@@ -106,7 +106,7 @@ def _context(
 
 
 def test_global_graph_padding_uses_max_dp_batch_for_every_rank():
-    runner = _runner(local=False, capture_bs=[1, 2, 4, 8])
+    runner = _runner(local=False, capture_bs=[1, 2, 4, 8], coordinated=True)
     global_bs = [8, 5, 2, 0]
 
     for local_bs in global_bs:
@@ -120,7 +120,9 @@ def test_global_graph_padding_uses_max_dp_batch_for_every_rank():
 def test_local_graph_padding_rounds_up_each_rank_and_idle_uses_smallest(
     local_bs, expected, verify_width
 ):
-    runner = _runner(local=True, capture_bs=[1, 2, 4, 8], verify_width=verify_width)
+    runner = _runner(
+        local=True, capture_bs=[1, 2, 4, 8], verify_width=verify_width, coordinated=True
+    )
     ctx = _context(local_bs, [8, 5, 2, 0], verify_width=verify_width)
 
     assert runner.can_run(local_bs, ctx)
@@ -128,7 +130,7 @@ def test_local_graph_padding_rounds_up_each_rank_and_idle_uses_smallest(
 
 
 def test_mixed_step_and_global_batch_over_ladder_force_the_whole_group_eager():
-    runner = _runner(local=True, capture_bs=[1, 2, 4, 8])
+    runner = _runner(local=True, capture_bs=[1, 2, 4, 8], coordinated=True)
 
     mixed_ctx = _context(2, [8, 5, 2, 0], all_decode_or_idle=False)
     assert not runner.can_run(2, mixed_ctx)
@@ -149,7 +151,11 @@ def test_idle_respects_the_smallest_explicit_capture_bucket(disable_padding):
         )
     )
     runner = _runner(
-        local=True, capture_bs=sizes, disable_padding=disable_padding, verify_width=6
+        local=True,
+        capture_bs=sizes,
+        disable_padding=disable_padding,
+        verify_width=6,
+        coordinated=True,
     )
     ctx = _context(0, [8, 0, 0, 0], verify_width=6)
 
@@ -159,7 +165,9 @@ def test_idle_respects_the_smallest_explicit_capture_bucket(disable_padding):
 
 
 def test_disable_padding_requires_every_nonzero_peer_graph_to_be_captured():
-    runner = _runner(local=True, capture_bs=[1, 2], disable_padding=True)
+    runner = _runner(
+        local=True, capture_bs=[1, 2], disable_padding=True, coordinated=True
+    )
     global_bs = [4, 2, 0, 0]
 
     for local_bs in global_bs:

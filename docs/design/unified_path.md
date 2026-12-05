@@ -27,7 +27,8 @@ round). Ranks that each hold the whole model (attention DP with every other
 group at width 1 within the rank) exchange nothing in a forward and gather no
 counts: each selects, captures and replays its decode graphs, prefill graphs
 and drafter graphs from its own batch, exactly as without attention DP
-(`ModelExecutorConfig.coordinated_dp_size` is 1). Every rule below that names
+(`Mapping.coordinated_attn_dp_size`, carried to the graph owners as
+`ModelExecutorConfig.coordinated_dp_size`, is 1). Every rule below that names
 attention DP applies to ranks kept in step.
 
 For models with reduce-scattered MoE input, the scheduler already supplies the

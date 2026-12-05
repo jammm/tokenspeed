@@ -549,7 +549,7 @@ class PrefillGraph:
         # Width of the attention-DP group whose forwards are kept in step, and
         # so must replay rank-uniform graphs. Ranks that advance independently
         # select, capture and replay like a lone replica.
-        self.dp_size = config.coordinated_dp_size
+        self.coordinated_dp_size = config.coordinated_dp_size
         # The expert load counters' live-row mask (None without load
         # recording): a bucket replay marks the filler rows past each rank's
         # real tokens before the graph runs and clears the mark after.
@@ -580,11 +580,18 @@ class PrefillGraph:
             # prefill eager while text-only peers replay desyncs the EP
             # collectives. Until the DP metadata gather carries a multimodal
             # flag, keep the graph off for multimodal models under DP.
-            or (self.dp_size > 1 and model_runner.model_config.is_multimodal_active)
+            or (
+                self.coordinated_dp_size > 1
+                and model_runner.model_config.is_multimodal_active
+            )
         )
         self._dp_stage_live_counts: torch.Tensor | None = None
         self._dp_stage_group: torch.distributed.ProcessGroup | None = None
-        if not self.disable and self.dp_size > 1 and self._narrowing is not None:
+        if (
+            not self.disable
+            and self.coordinated_dp_size > 1
+            and self._narrowing is not None
+        ):
             if isinstance(self.inner_model, DPNarrowingPrefillModel):
                 self._dp_stage_live_counts = (
                     self.inner_model.dp_prefill_graph_live_counts()
@@ -599,6 +606,8 @@ class PrefillGraph:
         self.decoder_buckets: list[int] = []
         if self._narrowing is not None and not self.disable:
             window = self._narrowing.max_decoder_rows_per_request
+            # A rank's request capacity: max_num_seqs is shared by every
+            # attention-DP rank, whether or not their forwards are kept in step.
             max_bs = config.max_num_seqs // config.data_parallel_size
             token_budget = (
                 config.chunked_prefill_size
@@ -679,7 +688,7 @@ class PrefillGraph:
             return
         if (
             self._narrowing is not None
-            and self.dp_size > 1
+            and self.coordinated_dp_size > 1
             and self._dp_stage_group is None
         ):
             # The forward thread must not interleave its reductions with the
@@ -695,12 +704,15 @@ class PrefillGraph:
         max_capture_tokens = max(self.capture_buckets)
         if self._narrowing is not None:
             max_capture_tokens = max(max_capture_tokens, max(self.decoder_buckets))
-        self._input_embeds_buf = torch.zeros(
-            max_capture_tokens,
-            weight.shape[1],
-            dtype=weight.dtype,
-            device=weight.device,
-        )
+        # Captured placeholder: its address is replayed, so it lives in the
+        # persistent region and survives a memory release.
+        with self.memory_saver_adapter.named_region("attention_state"):
+            self._input_embeds_buf = torch.zeros(
+                max_capture_tokens,
+                weight.shape[1],
+                dtype=weight.dtype,
+                device=weight.device,
+            )
         # Seam: backends alloc static buffers or refuse capture; kept
         # outside inference mode (in-place refresh). Base default: no-op.
         self._captures.clear()
@@ -754,7 +766,7 @@ class PrefillGraph:
             # Breaks record the ambient dummy ctx; it is rebound live at replay.
             try:
                 with active_forward(self._ctx):
-                    if self.dp_size == 1:
+                    if self.coordinated_dp_size == 1:
                         self.attn_backend.prepare_prefill_metadata(
                             bucket, minimum_bs, self._ctx.forward_mode, capture=False
                         )
@@ -869,7 +881,7 @@ class PrefillGraph:
             statics = state_buffers.for_rows(rows)
             try:
                 with active_forward(self._ctx):
-                    if self.dp_size == 1:
+                    if self.coordinated_dp_size == 1:
                         self.attn_backend.prepare_prefill_metadata(
                             rows, bs, self._ctx.forward_mode, capture=False
                         )
@@ -941,7 +953,7 @@ class PrefillGraph:
             plan.append((bucket, None))
             # Admission across ranks kept in step must be rank-uniform; keep
             # their existing route.
-            if self.dp_size > 1:
+            if self.coordinated_dp_size > 1:
                 continue
             plan.extend(
                 (bucket, bs)
@@ -1101,8 +1113,10 @@ class PrefillGraph:
         narrowing model, the token ladder otherwise) from ``spec``'s trailing
         shapes and dtypes, so every capture's output fits a leading slice; a
         later capture whose outputs differ in count, width, dtype or device is
-        an error. The last warmup's outputs were just freed, so the allocation
-        reuses their blocks and adds nothing a capture's memory observer sees.
+        an error. The graphs replay the buffers' addresses, so they live in
+        the persistent region and survive a memory release. Without a memory
+        saver the allocation reuses the blocks the last warmup's outputs just
+        freed and adds nothing a capture's memory observer sees.
         """
         if spec is None:
             raise ValueError("prefill graph capture needs a warmup to size its outputs")
@@ -1112,10 +1126,12 @@ class PrefillGraph:
                 if self._narrowing is None
                 else self.decoder_buckets
             )
-            self._outputs = [
-                torch.empty((max(ladder), *shape[1:]), dtype=dtype, device=device)
-                for shape, dtype, device in spec
-            ]
+            # The graphs replay these addresses: persistent region.
+            with self.memory_saver_adapter.named_region("attention_state"):
+                self._outputs = [
+                    torch.empty((max(ladder), *shape[1:]), dtype=dtype, device=device)
+                    for shape, dtype, device in spec
+                ]
         reserved = [(tuple(b.shape[1:]), b.dtype, b.device) for b in self._outputs]
         wanted = [(shape[1:], dtype, device) for shape, dtype, device in spec]
         if wanted != reserved:
@@ -1394,7 +1410,7 @@ class PrefillGraph:
             gather_ids=torch.cumsum(seq_lens_gpu.to(torch.int64), dim=0) - 1,
             query_shard=query_shard,
         )
-        if self.dp_size > 1:
+        if self.coordinated_dp_size > 1:
             ctx.global_num_tokens = [num_tokens] * self.config.world_size
             ctx.global_bs = [bs] * self.config.world_size
             ctx.global_num_decodes = [0] * self.config.world_size
@@ -1610,7 +1626,7 @@ class PrefillGraph:
         else:
             cap, output = self._captures[bucket, None]
             route = "ordinary"
-            if self.dp_size == 1 and self.attn_backend.step_counter is None:
+            if self.coordinated_dp_size == 1 and self.attn_backend.step_counter is None:
                 capture_bs = self._merged_capture_bs(bucket, ctx)
                 ready = self.attn_backend.prepare_prefill_metadata(
                     bucket,
@@ -1684,7 +1700,7 @@ class PrefillGraph:
         encoder = self._encoders[bucket] if bucket is not None else None
         if (
             encoder is not None
-            and self.dp_size == 1
+            and self.coordinated_dp_size == 1
             and self.attn_backend.step_counter is None
         ):
             self.attn_backend.prepare_prefill_metadata(
@@ -1743,7 +1759,7 @@ class PrefillGraph:
         context, attention breaks, logits and scheduler see the real count.
         """
         if (
-            self.dp_size != 1
+            self.coordinated_dp_size != 1
             or self.attn_backend.step_counter is not None
             or not ctx.forward_mode.is_extend()
         ):
@@ -1780,7 +1796,7 @@ class PrefillGraph:
         supports_inputs = (
             multimodal_context is None or self._multimodal_input_embeds is not None
         )
-        if self.dp_size > 1 and self._narrowing is not None:
+        if self.coordinated_dp_size > 1 and self._narrowing is not None:
             return self._select_dp_stage_buckets(ctx, supports_inputs)
         if (
             not supports_inputs
@@ -1874,7 +1890,7 @@ class PrefillGraph:
         ``all_extend`` is False whenever any rank is idle and the graph stays off
         (e.g. warmup), correctly falling back to eager.
         """
-        if self.dp_size <= 1 or ctx.global_num_tokens is None:
+        if self.coordinated_dp_size <= 1 or ctx.global_num_tokens is None:
             return self._padded_bucket(ctx.input_num_tokens)
         if not ctx.all_extend:
             return None
@@ -1911,7 +1927,7 @@ class PrefillGraph:
         """
         saved = (ctx.input_num_tokens, ctx.global_num_tokens, ctx.global_bs)
         ctx.input_num_tokens = bucket
-        if self.dp_size > 1 and ctx.global_num_tokens is not None:
+        if self.coordinated_dp_size > 1 and ctx.global_num_tokens is not None:
             ctx.global_num_tokens = [bucket] * self.config.world_size
             ctx.global_bs = [1] * self.config.world_size
         try:
@@ -1930,7 +1946,7 @@ class PrefillGraph:
         logger.info(
             # The replay mode actually taken (mirrors _select_bucket), a DP-debug anchor.
             f"prefill breakable graph ENGAGED ({kind!s}): bucket={bucket:d} dp="
-            f"{self.dp_size > 1 and ctx.global_num_tokens is not None!s} mode="
+            f"{self.coordinated_dp_size > 1 and ctx.global_num_tokens is not None!s} mode="
             f"{ctx.forward_mode!s} "
             "(mixed prefill+decode batches supported)",
         )

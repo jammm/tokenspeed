@@ -820,6 +820,7 @@ def test_executor_input_capacity_covers_decode_capture(
         max_num_seqs=4,
         data_parallel_size=1,
         enable_memory_saver=False,
+        requires_forward_coordination=False,
         spec_algo="DSPARK" if width > 1 else None,
         spec_num_tokens=width,
         chunked_prefill_size=chunk_size,
@@ -1031,7 +1032,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     pg.attn_backend = SimpleNamespace(init_forward_metadata=init_metadata)
     pg.token_to_kv_pool = SimpleNamespace(arena=SimpleNamespace(cache_group_specs=()))
     pg.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
-    pg.dp_size = 1
+    pg.coordinated_dp_size = 1
     pg.drafter = None
     executor.prefill_graph = pg
     monkeypatch.setattr(model_executor, "autotune", tuner)

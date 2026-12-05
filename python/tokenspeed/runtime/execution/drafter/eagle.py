@@ -230,11 +230,7 @@ class Eagle(HiddenStateDrafter):
         # For constructing fallback global_num_tokens during CUDA graph capture.
         # Width of the attention-DP group whose forwards are kept in step;
         # ranks that advance independently draft like a lone replica.
-        self.dp_size = (
-            draft_model_runner.mapping.attn.dp_size
-            if draft_model_runner.mapping.requires_forward_coordination
-            else 1
-        )
+        self.coordinated_dp_size = draft_model_runner.mapping.coordinated_attn_dp_size
         self.world_size = draft_model_runner.mapping.world_size
 
         # Draft-side request-token history (e.g. a draft with its own n-gram
@@ -636,7 +632,7 @@ class Eagle(HiddenStateDrafter):
             # target model's total tokens (which may be bs * spec_num_tokens).
             step_global_num_tokens = global_num_tokens
 
-            if self.dp_size > 1:
+            if self.coordinated_dp_size > 1:
                 if global_bs is not None:
                     step_global_num_tokens = global_bs
                 else:
@@ -880,7 +876,7 @@ class Eagle(HiddenStateDrafter):
         if self.spec_num_steps <= 1:
             return self._draft_window(bs, next_tokens)
 
-        if self.input_buffers.all_extends_mid_chunk and self.dp_size == 1:
+        if self.input_buffers.all_extends_mid_chunk and self.coordinated_dp_size == 1:
             # Skip multi-step when the whole batch is mid-chunk EXTEND:
             # no request completes a target-side speculative verification
             # after this forward, so any speculative tokens would be discarded.
@@ -928,7 +924,7 @@ class Eagle(HiddenStateDrafter):
         """Whether extend rounds split: a split draft's chain, without attention DP."""
         return (
             self._split_draft
-            and self.dp_size == 1
+            and self.coordinated_dp_size == 1
             and self.tree_spec is None
             and self.draft_sampler is None
             and not self.draft_reads_token_history
@@ -1148,7 +1144,7 @@ class Eagle(HiddenStateDrafter):
             and self.draft_sampler is None
             and not self.draft_reads_token_history
             and not self._model_shares_mtp_topk()
-            and self.dp_size == 1
+            and self.coordinated_dp_size == 1
             and self.draft_model_runner.mapping.pp_size == 1
         )
 

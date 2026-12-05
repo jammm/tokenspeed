@@ -32,7 +32,13 @@ from __future__ import annotations
 
 import os
 import sys
-from test.runtime.drafter_prefill_graph_test_utils import RecordingObserver
+from test.runtime.drafter_prefill_graph_test_utils import (
+    RecordingObserver,
+    coordinated_dp_mapping,
+    full_replica_dp_mapping,
+    lone_replica_mapping,
+    pipeline_mapping,
+)
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +47,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.breakable_cuda_graph import (  # noqa: E402
     current_forward_ctx,
 )
@@ -83,8 +90,7 @@ def _drafter(
     *,
     max_bs: int = 4,
     attention_kind: str = "kimi_mla",
-    dp_size: int = 1,
-    pp_size: int = 1,
+    mapping: Mapping,
     device: str = "cpu",
 ) -> DSpark:
     """A DSpark carrying only the state the block graphs read."""
@@ -93,9 +99,7 @@ def _drafter(
     drafter._head_max_bs = max_bs
     drafter.draft_sampler = None
     drafter.attention_kind = attention_kind
-    drafter.draft_model_runner = SimpleNamespace(
-        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=dp_size), pp_size=pp_size)
-    )
+    drafter.draft_model_runner = SimpleNamespace(mapping=mapping)
     drafter.input_buffers = SimpleNamespace(
         max_bs=max_bs,
         req_pool_indices_buf=torch.arange(max_bs, device=device),
@@ -144,27 +148,36 @@ def _capture(drafter, plan, *, entries, num_warmup=1, stream=None, prepare=None)
 
 
 def test_the_plan_takes_the_block_draft_at_every_request_count() -> None:
-    assert _drafter(max_bs=4).extend_graph_plan([16, 32]) == {
-        EXTEND_DECODE_SERIES: [(4, 4), (3, 3), (2, 2), (1, 1)]
-    }
-    plan = _drafter(max_bs=40).extend_graph_plan([16])
+    assert _drafter(max_bs=4, mapping=lone_replica_mapping()).extend_graph_plan(
+        [16, 32]
+    ) == {EXTEND_DECODE_SERIES: [(4, 4), (3, 3), (2, 2), (1, 1)]}
+    plan = _drafter(max_bs=40, mapping=lone_replica_mapping()).extend_graph_plan([16])
     assert plan[EXTEND_DECODE_SERIES] == [(bs, bs) for bs in range(16, 0, -1)]
 
 
 @pytest.mark.parametrize(
     "setup",
     [
-        dict(attention_kind="qwen_mha"),
-        dict(dp_size=2),
-        dict(pp_size=2),
+        dict(attention_kind="qwen_mha", mapping=lone_replica_mapping()),
+        dict(mapping=coordinated_dp_mapping()),
+        dict(mapping=pipeline_mapping()),
     ],
 )
 def test_configurations_the_block_graphs_cannot_bake_record_nothing(setup) -> None:
     assert _drafter(**setup).extend_graph_plan([16]) == {}
 
 
+def test_independent_dp_ranks_plan_the_block_graphs_like_a_lone_replica() -> None:
+    """Attention-DP ranks that advance independently run no collective in the
+    draft, so each records the block graphs a lone replica records."""
+    lone = _drafter(mapping=lone_replica_mapping()).extend_graph_plan([16, 32])
+    assert lone
+    independent = _drafter(mapping=full_replica_dp_mapping())
+    assert independent.extend_graph_plan([16, 32]) == lone
+
+
 def test_the_capture_records_the_sampled_counts_in_ladder_order(monkeypatch) -> None:
-    drafter = _drafter()
+    drafter = _drafter(mapping=lone_replica_mapping())
     prepared, captured = [], []
 
     def capture_block(self, bs, capture, window):
@@ -194,7 +207,7 @@ def test_the_capture_records_the_sampled_counts_in_ladder_order(monkeypatch) -> 
 
 
 def test_a_capture_without_warmup_is_refused() -> None:
-    drafter = _drafter()
+    drafter = _drafter(mapping=lone_replica_mapping())
     plan = drafter.extend_graph_plan([16])
     with pytest.raises(ValueError, match="warmup"):
         drafter.capture_extend_graphs(
@@ -232,7 +245,7 @@ def _round(bs, num_extends, *, global_num_tokens=None, shard_size=None):
     ],
 )
 def test_only_a_pure_extend_at_a_recorded_count_replays(ctx, replays) -> None:
-    drafter = _drafter()
+    drafter = _drafter(mapping=lone_replica_mapping())
     drafter._block_graphs[2] = dflash._BlockGraph(capture=None, ctx=None)
     assert drafter._replays_block(ctx) is replays
 
@@ -250,7 +263,7 @@ def test_a_replayed_round_stages_its_block_then_replays(
     monkeypatch, num_extends
 ) -> None:
     """A pure extend stages and replays; a mixed round drafts eagerly."""
-    drafter = _drafter()
+    drafter = _drafter(mapping=lone_replica_mapping())
     drafter.target_model = object()
     drafter._context_written = False
     marker = object()
@@ -307,7 +320,7 @@ def _toy_draft(self, current_tokens, prepared=False):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 def test_a_replay_drafts_from_the_rounds_staged_inputs(monkeypatch) -> None:
-    drafter = _drafter(max_bs=2, device="cuda")
+    drafter = _drafter(max_bs=2, device="cuda", mapping=lone_replica_mapping())
     monkeypatch.setattr(DSpark, "_draft_native", _toy_draft)
 
     def prepare(tokens, bs):

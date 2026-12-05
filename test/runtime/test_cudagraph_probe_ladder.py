@@ -53,6 +53,9 @@ from tokenspeed.runtime.execution.prefill_graph import (  # noqa: E402
     PrefillGraph,
 )
 from tokenspeed.runtime.layers.attention import registry  # noqa: E402
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 WIDTH = cudagraph_memory.PROBE_ENTRIES_PER_LADDER
 
@@ -100,6 +103,9 @@ def _decode_runner(capture_bs, variants=None):
 def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=None):
     """A PrefillGraph with only what the capture loops read."""
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
     graph.disable = False
     graph.capture_buckets = list(buckets)
     graph.decoder_buckets = list(decoder_buckets or ())
@@ -120,7 +126,7 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=sizes,
     )
-    graph.dp_size = 1
+    graph.coordinated_dp_size = 1
     graph.reset_backend = []
     graph.dummies = []
     graph.attn_backend = SimpleNamespace(
@@ -222,12 +228,12 @@ def test_the_prefill_probe_samples_buckets_with_their_inline_variants() -> None:
     graph._capture_all_buckets(None, None, _CountingObserver())
     assert set(graph._captures) == set(graph.capture_plan["prefill"])
 
-    graph.dp_size = 2
+    graph.coordinated_dp_size = 2
     assert graph.capture_ladders(None) == {
         "prefill": CapturedLadder(buckets, list(range(WIDTH + 2)))
     }
     graph.attn_backend.admits_prefill_graph = lambda *_a: False
-    graph.dp_size = 1
+    graph.coordinated_dp_size = 1
     assert graph.capture_plan == {
         "prefill": [(b, None) for b in reversed(graph.capture_buckets)]
     }
@@ -375,6 +381,9 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         return torch.zeros(1), None
 
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
     graph.num_warmup = 2
     graph._pool = None
     graph._handoff_storage = {}
@@ -442,6 +451,9 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
 def test_every_capture_lands_its_output_in_one_shared_buffer() -> None:
     """Outputs are leading rows of one buffer set sized for the widest graph."""
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
     graph.capture_buckets, graph.decoder_buckets = [4, 8], []
     graph._narrowing = None
     graph._outputs = None
@@ -502,6 +514,9 @@ def test_narrowing_decoders_share_outputs_and_encoders_keep_their_handoffs(
     monkeypatch.setattr(torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_k: None)
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
     graph.num_warmup, graph._pool, graph._ctx = 1, None, None
     graph.capture_buckets, graph.decoder_buckets = [64, 128], [8, 16]
     graph._outputs = None

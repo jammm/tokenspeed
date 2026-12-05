@@ -1854,13 +1854,15 @@ class DFlash(BaseDrafter):
         The block rows of an MLA draft are decode rows whatever the round
         (``_draft_native``), so one graph per request count serves every
         prefill round of that count. Every rank running the drafter's
-        collectives must reach the same replay decision: attention DP decides
-        per rank, and pipeline stages are not validated.
+        collectives must reach the same replay decision: attention-DP ranks
+        kept in step decide per rank, and pipeline stages are not validated.
+        Attention-DP ranks that advance independently replay like a lone
+        replica.
         """
         mapping = self.draft_model_runner.mapping
         return (
             self.attention_kind == "kimi_mla"
-            and mapping.attn.dp_size == 1
+            and mapping.coordinated_attn_dp_size == 1
             and mapping.pp_size == 1
         )
 
