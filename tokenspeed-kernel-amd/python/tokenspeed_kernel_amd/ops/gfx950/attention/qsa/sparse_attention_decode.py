@@ -24,11 +24,12 @@ A verify step attends several consecutive query rows of each request (the
 draft tokens), whose selected KV blocks overlap heavily. A workgroup serves
 all rows of one request for one KV head: it builds the union of the rows'
 selected blocks in LDS from their logical block lists (a binary search of each
-block in the earlier rows' sorted lists), gathers every union block once, and
-masks each row's query heads to the blocks that row selected. Small batches
-split the union over workgroups and merge the partial softmax states with
-the per-row kernel's merge. See the "gfx950 QSA sparse attention for decode
-rows" section of ``ops/README.md``.
+block in the earlier rows' sorted lists, skipped when the lists nest, as they
+do while the context is within the selection budget), gathers every union
+block once, and masks each row's query heads to the blocks that row selected.
+Small batches split the union over workgroups and merge the partial softmax
+states with the per-row kernel's merge. See the "gfx950 QSA sparse attention
+for decode rows" section of ``ops/README.md``.
 """
 
 from __future__ import annotations
@@ -203,43 +204,71 @@ def gluon_qsa_sparse_attention_decode_union_gfx950(
     # block owns its own entry (exact, without sharing).
     next_key = keys_smem.gather(gl.minimum(e + 1, ELEMS - 1), 0)
     in_order = (e_col == NUM_BLOCKS - 1) | (key < next_key) | (next_key == NO_BLOCK)
-    sorted_rows = gl.min(in_order.to(gl.int32), axis=0)
-    # Every block of row r searches each earlier row s: all (r, s) pairs run
-    # as one tensor, so independent LDS chains overlap their latencies. A
-    # hit marks the block as held earlier and adds row r to the mask of the
-    # earlier copy; the first row holding a block keeps a mask of every
-    # later row holding it (other copies are not emitted).
-    PAIRS: gl.constexpr = QUERY_ROWS * (QUERY_ROWS - 1) // 2
-    PAIRS_PAD: gl.constexpr = 1 << (PAIRS - 1).bit_length()
-    pair_layout: gl.constexpr = gl.BlockedLayout([1], [64], [num_warps], [0])
-    t = gl.arange(0, PAIRS_PAD * NUM_BLOCKS, layout=pair_layout)
-    pair = t // NUM_BLOCKS
-    # Pair p is (r, s) with p = r (r - 1) / 2 + s, s < r.
-    t_row = gl.full([PAIRS_PAD * NUM_BLOCKS], 1, gl.int32, pair_layout)
-    for k in gl.static_range(2, QUERY_ROWS + 1):
-        t_row += (pair >= k * (k - 1) // 2).to(gl.int32)
-    t_list = pair - t_row * (t_row - 1) // 2
-    t_elem = gl.minimum(t_row, QUERY_ROWS - 1) * NUM_BLOCKS + t % NUM_BLOCKS
-    t_key = keys_smem.gather(t_elem, 0)
-    t_slot = slots_smem.gather(t_elem, 0)
-    base = t_list * NUM_BLOCKS
-    pos = gl.zeros([PAIRS_PAD * NUM_BLOCKS], gl.int32, pair_layout)
-    for b in gl.static_range(SEARCH_STEPS):
-        probe = keys_smem.gather(base + pos + ((NUM_BLOCKS >> (b + 1)) - 1), 0)
-        pos = gl.where(probe < t_key, pos + (NUM_BLOCKS >> (b + 1)), pos)
-    hit = (
-        (pair < PAIRS)
-        & (keys_smem.gather(base + pos, 0) == t_key)
-        & (slots_smem.gather(base + pos, 0) == t_slot)
-    )
+    # Per entry: EARLIER when an earlier row holds the block, and the later
+    # rows holding it in the low bits.
     EARLIER: gl.constexpr = 1 << 16
-    flags_smem.atomic_scatter_or(
-        gl.full([PAIRS_PAD * NUM_BLOCKS], EARLIER, gl.int32, pair_layout),
-        t_elem,
-        0,
-        mask=hit,
+    # Nested lists need no search. When every row is a prefix of the next
+    # (the same ids and slots, column for column), a block is held earlier
+    # exactly when the row above has an entry in its column, and by every
+    # later row: what the searches would find. Requests whose context is
+    # within the selection budget attend every block, so their rows nest;
+    # padding requests are empty. Ids and slots must agree on which entries
+    # exist, as the searches match both.
+    has_key = block >= 0
+    below = gl.minimum(e + NUM_BLOCKS, ELEMS - 1)
+    prefix_of_next = (
+        (e_row == QUERY_ROWS - 1)
+        | ~has_key
+        | ((keys_smem.gather(below, 0) == key) & (slots_smem.gather(below, 0) == slot))
     )
-    flags_smem.atomic_scatter_or(1 << t_row, base + pos, 0, mask=hit)
+    nests = prefix_of_next & (has_key == valid)
+    # One reduction counts both kinds of exceptions.
+    COUNT_BITS: gl.constexpr = ELEMS.bit_length()
+    exceptions = gl.sum(
+        (~in_order).to(gl.int32) + ((~nests).to(gl.int32) << COUNT_BITS), axis=0
+    )
+    sorted_rows = ((exceptions & ((1 << COUNT_BITS) - 1)) == 0).to(gl.int32)
+    if exceptions == 0:
+        above_key = keys_smem.gather(gl.maximum(e - NUM_BLOCKS, 0), 0)
+        held_above = (e_row > 0) & (above_key != NO_BLOCK)
+        later_rows = ((1 << QUERY_ROWS) - 1) & ~((2 << e_row) - 1)
+        flags_smem.store(gl.where(held_above, EARLIER, 0) | later_rows)
+    else:
+        # Every block of row r searches each earlier row s: all (r, s) pairs
+        # run as one tensor, so independent LDS chains overlap their
+        # latencies. A hit marks the block as held earlier and adds row r to
+        # the mask of the earlier copy; the first row holding a block keeps a
+        # mask of every later row holding it (other copies are not emitted).
+        PAIRS: gl.constexpr = QUERY_ROWS * (QUERY_ROWS - 1) // 2
+        PAIRS_PAD: gl.constexpr = 1 << (PAIRS - 1).bit_length()
+        pair_layout: gl.constexpr = gl.BlockedLayout([1], [64], [num_warps], [0])
+        t = gl.arange(0, PAIRS_PAD * NUM_BLOCKS, layout=pair_layout)
+        pair = t // NUM_BLOCKS
+        # Pair p is (r, s) with p = r (r - 1) / 2 + s, s < r.
+        t_row = gl.full([PAIRS_PAD * NUM_BLOCKS], 1, gl.int32, pair_layout)
+        for k in gl.static_range(2, QUERY_ROWS + 1):
+            t_row += (pair >= k * (k - 1) // 2).to(gl.int32)
+        t_list = pair - t_row * (t_row - 1) // 2
+        t_elem = gl.minimum(t_row, QUERY_ROWS - 1) * NUM_BLOCKS + t % NUM_BLOCKS
+        t_key = keys_smem.gather(t_elem, 0)
+        t_slot = slots_smem.gather(t_elem, 0)
+        base = t_list * NUM_BLOCKS
+        pos = gl.zeros([PAIRS_PAD * NUM_BLOCKS], gl.int32, pair_layout)
+        for b in gl.static_range(SEARCH_STEPS):
+            probe = keys_smem.gather(base + pos + ((NUM_BLOCKS >> (b + 1)) - 1), 0)
+            pos = gl.where(probe < t_key, pos + (NUM_BLOCKS >> (b + 1)), pos)
+        hit = (
+            (pair < PAIRS)
+            & (keys_smem.gather(base + pos, 0) == t_key)
+            & (slots_smem.gather(base + pos, 0) == t_slot)
+        )
+        flags_smem.atomic_scatter_or(
+            gl.full([PAIRS_PAD * NUM_BLOCKS], EARLIER, gl.int32, pair_layout),
+            t_elem,
+            0,
+            mask=hit,
+        )
+        flags_smem.atomic_scatter_or(1 << t_row, base + pos, 0, mask=hit)
     gl.barrier()
     flags = flags_smem.load(elem_layout)
     owns = (valid & (((flags & EARLIER) == 0) | (sorted_rows == 0))).to(gl.int32)
@@ -561,10 +590,13 @@ def gluon_qsa_sparse_attention_decode_gfx950(
         part = (
             o_row.to(gl.int64) * (GROUP * NUM_KV_HEADS) + o_head
         ) * num_splits + split
+        # Heads without a valid slot in this split (padding requests, splits
+        # past a short union) store no partial: the merge reads only the
+        # partials whose log-sum-exp is finite.
         gl.store(
             partial_out + part[:, None] * VALUE_DIM + o_d[None, :],
             out,
-            mask=o_valid[:, None],
+            mask=(o_valid & (l_i > 0))[:, None],
         )
         # Base-2 log-sum-exp; -inf marks a split without valid slots.
         lse = gl.where(l_i > 0, m_i + gl.log2(l_i), float("-inf"))

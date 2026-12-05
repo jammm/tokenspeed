@@ -717,10 +717,13 @@ def gluon_qsa_sparse_attention_gfx950(
         part = (
             o_row.to(gl.int64) * (GROUP * NUM_KV_HEADS) + o_heads
         ) * num_splits + split
+        # Heads without a valid slot in this split (padding rows, splits past
+        # a short row) store no partial: the merge reads only the partials
+        # whose log-sum-exp is finite.
         gl.store(
             partial_out + part[:, None] * VALUE_DIM + o_d[None, :],
             out,
-            mask=head_mask,
+            mask=(o_valid & (l_i > 0))[:, None],
         )
         # Base-2 log-sum-exp; -inf marks a split without valid slots.
         lse = gl.where(l_i > 0, m_i + gl.log2(l_i), float("-inf"))
@@ -756,9 +759,11 @@ def gluon_qsa_sparse_attention_merge_gfx950(
     split_mask = splits < num_splits
     base = (row.to(gl.int64) * NUM_HEADS + head) * num_splits
     lse = gl.load(partial_lse + base + splits, mask=split_mask, other=float("-inf"))
+    # A split without valid slots (lse of -inf) weighs zero and stored no
+    # partial: its row is not read.
     parts = gl.load(
         partial_out + (base + splits)[:, None] * VALUE_DIM + dv[None, :],
-        mask=split_mask[:, None],
+        mask=(lse > float("-inf"))[:, None],
         other=0.0,
     )
     lse_max = gl.max(lse, axis=0)

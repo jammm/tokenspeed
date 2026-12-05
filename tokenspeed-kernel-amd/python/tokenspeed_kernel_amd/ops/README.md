@@ -2501,7 +2501,13 @@ split count rounds down, so a grid never spills into a mostly idle second round
 of workgroups; splitting further toward the eight workgroups per CU that stay
 resident measured slower, with or without pairs: the gathers are bound by
 memory traffic, and each extra split adds a compaction, its partials and merge
-work.
+work. The partials are the expensive part of a short-context call: 16 MB of
+them (64 rows of 16 splits) cost about 4 us to store and 4 us to read back,
+as much as the gathers of a 1400-token context. A head without a valid slot
+in a split (a padding row of a captured graph, a split past the end of a
+short row) therefore stores only its log-sum-exp of `-inf`, and the merge
+reads the partials of finite log-sum-exps only; such a split weighed zero
+before, so outputs are unchanged.
 
 ### gfx950 QSA sparse attention for prefill rows
 
@@ -2702,7 +2708,16 @@ increasing order.
    writes the owned entries' first slots and masks, in row-major order, to
    global scratch with their count. A per-request kernel builds the union once
    for both KV heads and all splits: built inside every attention workgroup
-   it cost 10-18 us of prologue each.
+   it cost 10-18 us of prologue each. Nested lists skip the searches: when
+   every row is a prefix of the next (the same ids and slots column for
+   column, ids and slots agreeing on which entries exist), a block is held
+   earlier exactly when the row above has an entry in its column, and by
+   every later row, so the flags the searches would set follow from the
+   columns. That is every request whose context is within the selection
+   budget (all blocks attended) and every padding request of a captured
+   graph. The lists are the same either way; the searches of such lists
+   were also the slowest (lanes without a block all probe the same LDS
+   words): 7.4-7.9 us a launch against 5.3 for full lists, 4.0-4.3 now.
 2. Attention (`gluon_qsa_sparse_attention_decode_gfx950`). A workgroup of
    `query_rows * 8 / 16` waves (2 for 4 rows) owns one request, one KV head and
    a split of the union's tiles: the 32 query heads of the 4 rows fill the
@@ -2716,6 +2731,9 @@ increasing order.
 3. Splits. Batches below 512 (request, KV head) programs split the union's
    tiles over up to 32 workgroups and merge their FP32 partials with
    `gluon_qsa_sparse_attention_merge_gfx950`, as the per-row kernel does.
+   A split whose heads have no valid slot (a padding request, a split past
+   a short union) stores only its `-inf` log-sum-exp, as in the per-row
+   kernel.
 
 Tried and kept out: tiles of 4 blocks (more loop overhead, 112 vs 104 us at
 64 requests); split targets of 256, 384, 768 and 1024 workgroups (no gain or

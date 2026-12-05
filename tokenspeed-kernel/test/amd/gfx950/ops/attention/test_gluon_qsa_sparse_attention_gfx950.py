@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.qsa import (
@@ -380,3 +382,50 @@ def test_gluon_qsa_sparse_attention_does_not_recompile_per_batch(
     ):
         for rows in (2, 5, 17, 33, 64, 99, 129, 191, 257, 511, 1025, 3000):
             run(rows)
+
+
+# A split without valid slots carries a log-sum-exp of -inf and stores no
+# partial, so the merge must not read its row: the scratch there is
+# uninitialized (NaN here), and rows whose splits are all empty (graph
+# padding) merge to zeros.
+@pytest.mark.parametrize("num_splits", [1, 3, 6, 16, 32])
+def test_gluon_qsa_sparse_attention_merge_skips_splits_without_slots(
+    num_splits,
+) -> None:
+    rows, num_heads, value_dim = 12, 16, 256
+    generator = torch.Generator(device="cuda").manual_seed(40 + num_splits)
+    partial_out = torch.randn(
+        (rows, num_heads, num_splits, value_dim), generator=generator, device="cuda"
+    )
+    partial_lse = torch.randn(
+        (rows, num_heads, num_splits), generator=generator, device="cuda"
+    )
+    empty = (
+        torch.rand((rows, num_heads, num_splits), generator=generator, device="cuda")
+        < 0.4
+    )
+    empty[3] = True  # a row without any valid slot
+    empty[5, :, 1:] = True  # a single live split
+    empty[7] = False
+    partial_lse[empty] = float("-inf")
+    partial_out[empty] = float("nan")
+    output = torch.empty((rows, num_heads, value_dim), device="cuda").bfloat16()
+    gluon_qsa_sparse_attention_merge_gfx950[(rows, num_heads)](
+        partial_out,
+        partial_lse,
+        output,
+        num_splits,
+        output.stride(0),
+        output.stride(1),
+        NUM_HEADS=num_heads,
+        VALUE_DIM=value_dim,
+        MAX_SPLITS=1 << (num_splits - 1).bit_length(),
+        num_warps=2,
+    )
+    # Splits weigh 2^lse (base-2 log-sum-exp); an empty split weighs zero.
+    weights = torch.softmax(partial_lse.double() * math.log(2.0), dim=-1)
+    weights = torch.where(empty, 0.0, weights).nan_to_num(0.0)
+    parts = torch.where(empty[..., None], 0.0, partial_out.double())
+    expected = (parts * weights[..., None]).sum(dim=2)
+    torch.testing.assert_close(output.double(), expected, atol=2e-2, rtol=8e-3)
+    assert torch.all(output[3] == 0)
