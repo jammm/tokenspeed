@@ -227,10 +227,47 @@ must match the rank a prefill pin selects, so a frontend pins the prefill
 rank and mints the room from one decision. Without a pin, a PD request
 follows the room residue (`room % dp_size`).
 
-Under `ts serve`, the engine's attention-DP ranks register with the bundled
-gateway as one grouped worker, which places each unpinned request on its
-least-loaded rank itself; the gateway's `--dp-aware` expansion does not apply
-to it.
+Under `ts serve`, each attention-DP rank registers with the bundled gateway
+as a worker of its own, and the gateway's routing policy places every request
+on a rank. With several ranks `ts serve` starts the gateway with
+`--policy least_load`, which places a request on the rank with the least work
+in flight (a simultaneous burst normally splits evenly, occasionally a few
+requests uneven, and a rank whose requests finished first is refilled first);
+with one rank it keeps `--policy passthrough`. An explicit
+`--policy` is kept. `passthrough` with several ranks sends every request to
+rank 0. The bundled gateway does not read a `data_parallel_rank` field from
+an OpenAI or `/generate` request body, so a client cannot pin a request to a
+rank through it; to keep a conversation on one rank for its prefix cache, use
+the gateway's sticky sessions (`--sticky-sessions`, with one
+`x-smg-routing-key` header value per conversation).
+
+### Full replicas under attention DP
+
+`--data-parallel-size N` alone replicates attention, the dense layers and the
+LM head, but splits each MoE layer over the N ranks (`--moe-tp-size` defaults
+to the stage world): every MoE layer then gathers the ranks' tokens and
+scatters the result back, and every forward of every rank runs in step with
+the others. That saves expert memory and costs throughput per GPU.
+
+When the model fits on one GPU, make each rank a full replica instead:
+
+```bash
+tokenspeed serve <model> \
+  --tensor-parallel-size 1 --data-parallel-size N \
+  --moe-tp-size 1 \
+  --max-num-seqs <N x per-GPU requests>
+```
+
+No layer is then split across the ranks
+(`Mapping.requires_forward_coordination` is false): the ranks exchange nothing
+in a forward and the control plane does not keep their rounds in step, so one
+rank's prefill does not pause another rank's decode. Each rank selects,
+captures and replays its decode and prefill CUDA graphs from its own batch,
+exactly like a single-GPU server, and takes the options a single-GPU server
+takes (for example `--decode-monokernel`). A model with a vocabulary-sharded
+side table needs that table whole on each rank as well (Qwen4-Exp:
+`--ple-table-layout attn_tp_sharded`). A shared Mooncake L3 namespace still
+has the ranks agree their flushes.
 
 ## MoE deployments
 

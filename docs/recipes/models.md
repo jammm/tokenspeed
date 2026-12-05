@@ -1409,6 +1409,49 @@ ts serve \
 - The host KV cache, state checkpoint and PLE options of the Qwen3.8 Flash
   Next AMD recipe below apply unchanged.
 
+Several GPUs in one server: the checkpoint fits on one MI350X, so make every
+GPU a full replica (one attention-DP rank per GPU, nothing split across them).
+Add to the one-GPU flags:
+
+```bash
+    --data-parallel-size <GPUs> \
+    --moe-tp-size 1 \
+    --ple-table-layout attn_tp_sharded \
+    --max-num-seqs <GPUs x N> \
+    --max-cudagraph-capture-size <N>
+```
+
+- `--moe-tp-size 1` keeps all experts on each GPU and
+  `--ple-table-layout attn_tp_sharded` the whole PLE table. Without them
+  `--data-parallel-size` splits each MoE layer and the PLE table over the
+  GPUs: every MoE layer then exchanges tokens between the GPUs, all GPUs step
+  together, and `--decode-monokernel` is refused. That layout decodes at 52
+  to 77% of the single-GPU rate per GPU; use it only when the weights do not
+  fit on one GPU.
+- With both flags the ranks share nothing in a forward: each decodes and
+  prefills on its own CUDA graphs, and one GPU's prefill does not pause
+  another GPU's decode. Every one-GPU flag above applies unchanged,
+  `--decode-monokernel` and the draft quantization flags included. Throughput
+  per GPU equals a single-GPU server's: DP2 and DP4 on MI350X at 16 to 64
+  requests per GPU and 400 to 512K tokens of context measure 97 to 101% of
+  the single-GPU rate per GPU, the same as one server per GPU (one request
+  per GPU: 98 to 102% by decode cycle time).
+- `--max-num-seqs` is the server's total: each GPU serves `max-num-seqs /
+  GPUs` requests. `--max-cudagraph-capture-size` stays the per-GPU count.
+- `ts serve` starts its gateway with `--policy least_load` for such a
+  server: every request goes to the GPU with the least work in flight. A
+  burst of simultaneous requests normally splits evenly; the gateway reads
+  the loads before it counts the requests it is placing, so a burst can
+  occasionally land a few requests uneven. `--policy round_robin` splits a
+  burst exactly but does not refill the GPU that drained first.
+- Each GPU has its own prefix cache; a follow-up turn reuses its prefix only
+  on the GPU that served the earlier turn. For multi-turn traffic add the
+  gateway's `--sticky-sessions` and send one `x-smg-routing-key` header
+  value per conversation. The bundled gateway does not route on a
+  `data_parallel_rank` request field.
+- One TP1 server per GPU behind your own router performs the same; one
+  server gives a single endpoint and one process to manage.
+
 ## Qwen3.8 Flash Next
 
 Qwen3.8-Flash-Next is a multimodal MoE model and an early preview of the
