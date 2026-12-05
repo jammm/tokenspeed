@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -36,6 +37,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig  # noqa: E402
+from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
 from tokenspeed.runtime.execution.drafter.eagle import (  # noqa: E402
     AcceptedPrefixPublisher,
@@ -72,10 +74,13 @@ from tokenspeed.runtime.models.qwen4_exp import (  # noqa: E402
 )
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (  # noqa: E402
     ATTENTION_TP,
+    EXPERT_KERNELS,
+    EXPERT_PARALLEL,
     NOT_MXFP4,
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
     Qwen4ExpMonokernelState,
+    _common_reasons,
     _dense_all,
     enable_decode_monokernels,
     forward_chain,
@@ -282,6 +287,85 @@ def test_packing_shares_one_state_and_folds_the_final_mixer(last) -> None:
     assert [layer.final_mixer for layer in layers] == [None, None, None] + [
         model.hyper_connection_mixer if folds else None
     ]
+
+
+class _SharedExpertMoELayer(torch.nn.Module):
+    """A decoder layer as the admission check reads it: a sparse MoE with a
+    shared expert on a served routed-expert kernel, under ``mapping``."""
+
+    def __init__(self, mapping: Mapping) -> None:
+        super().__init__()
+        self.mapping = mapping
+        self.is_moe = True
+        self.mlp = SimpleNamespace(
+            shared_expert=torch.nn.Identity(),
+            experts=SimpleNamespace(
+                plan={"apply_kernel_name": next(iter(EXPERT_KERNELS))}
+            ),
+            topk=SimpleNamespace(topk_config=SimpleNamespace(renormalize=True)),
+        )
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs,expected",
+    [
+        # One replica.
+        (dict(world_size=1), []),
+        # Attention DP with every expert whole on each rank (--moe-tp-size 1):
+        # the MoE group is a DP group and the layer runs like a lone replica.
+        (
+            dict(
+                world_size=2,
+                attn_tp_size=1,
+                attn_dp_size=2,
+                moe_tp_size=1,
+                moe_ep_size=1,
+            ),
+            [],
+        ),
+        (
+            dict(
+                world_size=4,
+                attn_tp_size=1,
+                attn_dp_size=4,
+                moe_tp_size=1,
+                moe_ep_size=1,
+            ),
+            [],
+        ),
+        # Attention DP with the experts split across the ranks (the default
+        # MoE TP, or EP): every MoE layer exchanges tokens between ranks.
+        (
+            dict(
+                world_size=2,
+                attn_tp_size=1,
+                attn_dp_size=2,
+                moe_tp_size=2,
+                moe_ep_size=1,
+            ),
+            [EXPERT_PARALLEL],
+        ),
+        (
+            dict(
+                world_size=2,
+                attn_tp_size=1,
+                attn_dp_size=2,
+                moe_tp_size=1,
+                moe_ep_size=2,
+            ),
+            [EXPERT_PARALLEL],
+        ),
+        (
+            dict(world_size=2, attn_tp_size=2, moe_tp_size=2, moe_ep_size=1),
+            [ATTENTION_TP, EXPERT_PARALLEL],
+        ),
+    ],
+)
+def test_monokernel_admission_follows_split_experts_not_data_parallel_ranks(
+    mapping_kwargs, expected
+) -> None:
+    layer = _SharedExpertMoELayer(Mapping(rank=0, **mapping_kwargs))
+    assert _common_reasons(layer) == expected
 
 
 def test_packing_fails_and_names_every_unserved_layer() -> None:
