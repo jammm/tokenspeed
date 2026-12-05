@@ -203,6 +203,11 @@ class HybridLinearAttnBackend(AttentionBackend):
     def reads_fp8_kv_scales(self, layer):
         return self._backend_for_layer(layer.layer_id).reads_fp8_kv_scales(layer)
 
+    def applies_sigmoid_output_gate(self, layer):
+        return self._backend_for_layer(layer.layer_id).applies_sigmoid_output_gate(
+            layer
+        )
+
     def query_dtype(self, layer, forward_mode, activation):
         return self._backend_for_layer(layer.layer_id).query_dtype(
             layer, forward_mode, activation

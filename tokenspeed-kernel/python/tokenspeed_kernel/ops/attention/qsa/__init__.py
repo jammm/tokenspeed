@@ -24,6 +24,7 @@ import math
 from collections.abc import Iterable
 
 import torch
+from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
@@ -239,6 +240,7 @@ def qsa_sparse_attention(
     override: str | None,
     solution: str | None,
     sparse_metadata: QSASparseMetadata | None,
+    output_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Attend to a per-query list of physical QSA KV-cache slots.
 
@@ -274,6 +276,13 @@ def qsa_sparse_attention(
         sparse_metadata: Logical representation of the same slots, enabling
             grouped attention kernels. Pass ``None`` explicitly for direct-slot
             kernels. Unsupported geometries use the physical slots.
+        output_gate: Optional gate logits shaped
+            ``[tokens, query_heads, value_head_dim]`` in the query dtype with
+            a contiguous last dimension. The output is then ``sigmoid_mul`` of
+            the attention output with this gate, with the same bits. A kernel
+            with the ``sigmoid_output_gate`` feature applies it where it
+            stores the output; otherwise the separate op runs after. The gate
+            does not change which kernel is selected.
 
     Returns:
         Attention output shaped
@@ -305,8 +314,17 @@ def qsa_sparse_attention(
         sparse_metadata.validate(
             q.shape[0], selected_slots.shape[1], query_width=max_seqlen_q
         )
+    value_dim = q.shape[-1] if k_cache.dtype == torch.uint8 else v_cache.shape[-1]
+    if output_gate is not None and (
+        output_gate.shape != (q.shape[0], q.shape[1], value_dim)
+        or output_gate.dtype != q.dtype
+        or output_gate.stride(-1) != 1
+    ):
+        raise ValueError(
+            "QSA output gate must be [tokens, query_heads, value_head_dim] in "
+            "the query dtype with a contiguous last dimension"
+        )
     if q.shape[0] == 0:
-        value_dim = q.shape[-1] if k_cache.dtype == torch.uint8 else v_cache.shape[-1]
         return q.new_empty((0, q.shape[1], value_dim))
     if k_cache.shape[0] < 2 or v_cache.shape[0] < 2:
         raise ValueError("QSA caches must include slot 1 for masked reads")
@@ -354,11 +372,15 @@ def qsa_sparse_attention(
         scale=scale,
     )
     metadata_kwargs = {}
-    if "qsa_sparse_metadata" in KernelRegistry.get().get_by_name(kernel.name).features:
+    features = KernelRegistry.get().get_by_name(kernel.name).features
+    if "qsa_sparse_metadata" in features:
         metadata_kwargs["sparse_metadata"] = sparse_metadata
         # Grouped attention reads request boundaries from its logical metadata.
         query_width = max_seqlen_q
-    return kernel(
+    gate_in_kernel = output_gate is not None and "sigmoid_output_gate" in features
+    if gate_in_kernel:
+        metadata_kwargs["output_gate"] = output_gate
+    output = kernel(
         q,
         k_cache,
         v_cache,
@@ -370,6 +392,12 @@ def qsa_sparse_attention(
         v_scale=v_scale,
         **metadata_kwargs,
     )
+    if output_gate is None or gate_in_kernel:
+        return output
+    # The selected kernel stores an ungated output: gate it in place.
+    gated = output.reshape(output.shape[0], -1).contiguous()
+    sigmoid_mul(gated, output_gate)
+    return gated.view(output.shape)
 
 
 # ===-----------------------------------------------------------------------===#

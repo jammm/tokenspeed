@@ -77,7 +77,49 @@ def test_qsa_sparse_attends_the_prewritten_cache(monkeypatch, forward_name):
         q, k, v, layer, locs, pool, bs=1, topk_indices=topk, ctx=ctx
     )
     assert output is sparse.return_value
-    sparse.assert_called_once_with(q, layer, pool, topk, ctx)
+    sparse.assert_called_once_with(q, layer, pool, topk, ctx, None)
+
+
+@pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])
+def test_qsa_sparse_hands_the_output_gate_to_the_kernels(monkeypatch, forward_name):
+    backend = object.__new__(QSAAttnBackend)
+    sparse = Mock(return_value=object())
+    monkeypatch.setattr(backend, "_sparse_attention", sparse)
+    q, k, v, layer, locs, pool = (object() for _ in range(6))
+    topk, ctx, gate = object(), object(), object()
+    assert backend.applies_sigmoid_output_gate(layer)
+    output = getattr(backend, forward_name)(
+        q,
+        k,
+        v,
+        layer,
+        locs,
+        pool,
+        bs=1,
+        topk_indices=topk,
+        ctx=ctx,
+        sigmoid_output_gate=gate,
+    )
+    assert output is sparse.return_value
+    sparse.assert_called_once_with(q, layer, pool, topk, ctx, gate)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])
+def test_qsa_dense_fallback_gates_after_mha(monkeypatch, forward_name):
+    from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+
+    config = _qsa_config(max_bs=1, is_draft=False, device="cpu")
+    backend = QSAAttnBackend(config, config.component(MHAConfig), kernel_page_size=64)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    rows = torch.randn(3, 64, device="cuda", generator=generator).bfloat16()
+    gate = torch.randn(3, 4, 16, device="cuda", generator=generator).bfloat16()
+    monkeypatch.setattr(MHAAttnBackend, forward_name, Mock(return_value=rows.clone()))
+    args = tuple(object() for _ in range(6))
+    output = getattr(backend, forward_name)(
+        *args, bs=1, topk_indices=None, ctx=object(), sigmoid_output_gate=gate
+    )
+    assert torch.equal(output, sigmoid_mul(rows.clone(), gate))
 
 
 @pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])

@@ -291,6 +291,9 @@ class Qwen4ExpBackend(AttentionBackend):
         # decides whether the call is an eager break of a breakable graph.
         return self.attention_backend.forward(*args, **kwargs)
 
+    def applies_sigmoid_output_gate(self, layer: PagedAttention) -> bool:
+        return self.attention_backend.applies_sigmoid_output_gate(layer)
+
     @property
     def sparse_topk(self) -> SparseTopKShare:
         return self.attention_backend.sparse_topk

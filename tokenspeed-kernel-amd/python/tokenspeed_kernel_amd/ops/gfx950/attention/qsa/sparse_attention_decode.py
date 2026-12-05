@@ -37,10 +37,12 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (
+    _check_output_gate,
     _gather_rows,
+    _launch_merge,
     _scalar_descale,
+    _sigmoid_gated,
     _tile_layouts,
-    gluon_qsa_sparse_attention_merge_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention_prefill import (
     _attend,
@@ -284,7 +286,7 @@ def gluon_qsa_sparse_attention_decode_union_gfx950(
 
 @gluon.jit(
     launch_metadata=_decode_metadata,
-    do_not_specialize=["num_rows", "num_splits"],
+    do_not_specialize=["num_rows", "num_splits", "stride_g_n", "stride_g_h"],
 )
 def gluon_qsa_sparse_attention_decode_gfx950(
     q,
@@ -297,6 +299,7 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     output,
     partial_out,
     partial_lse,
+    output_gate,
     scale_log2,
     k_scale,
     v_scale,
@@ -311,6 +314,8 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     stride_s_n,
     stride_o_n,
     stride_o_h,
+    stride_g_n,
+    stride_g_h,
     GROUP: gl.constexpr,
     NUM_KV_HEADS: gl.constexpr,
     HEAD_DIM: gl.constexpr,
@@ -321,6 +326,7 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     QUERY_ROWS: gl.constexpr,
     BLOCKS_PER_TILE: gl.constexpr,
     SPLIT: gl.constexpr,
+    GATE: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     BLOCK_M: gl.constexpr = 16 * num_warps
@@ -602,6 +608,19 @@ def gluon_qsa_sparse_attention_decode_gfx950(
         lse = gl.where(l_i > 0, m_i + gl.log2(l_i), float("-inf"))
         gl.store(partial_lse + part, lse, mask=o_valid)
     else:
+        if GATE:
+            # An unsplit launch gates in its own store (the merge otherwise).
+            out = _sigmoid_gated(
+                out,
+                gl.load(
+                    output_gate
+                    + o_row.to(gl.int64)[:, None] * stride_g_n
+                    + o_head[:, None].to(gl.int64) * stride_g_h
+                    + o_d[None, :],
+                    mask=o_valid[:, None],
+                    other=0.0,
+                ),
+            )
         gl.store(
             output
             + o_row.to(gl.int64)[:, None] * stride_o_n
@@ -632,6 +651,7 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
     block_size: int,
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
+    output_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """QSA sparse attention of uniform decode rows on GFX950.
 
@@ -656,6 +676,10 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         block_size: Slots per block (the indexer's compression ratio).
         k_scale: Optional scalar FP8 key descale.
         v_scale: Optional scalar FP8 value descale.
+        output_gate: Optional gate logits ``[rows, q_heads, value_dim]`` in
+            ``q``'s dtype with contiguous heads. The output is then the
+            attention output times ``sigmoid(output_gate)``, as
+            :func:`launch_gluon_qsa_sparse_attention_gfx950` gates it.
 
     Returns:
         Attention output ``[rows, q_heads, value_dim]`` in ``q``'s dtype.
@@ -692,8 +716,10 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         if cache.data_ptr() % 16 or any(nbytes % 16 for nbytes in row_bytes):
             raise ValueError("QSA K/V cache rows and heads must be 16-byte aligned")
     output = q.new_empty((rows, num_heads, value_dim))
+    _check_output_gate(output_gate, output)
     if rows == 0:
         return output
+    gated = output_gate is not None
     num_warps = query_rows * group // 16
     num_groups = rows // query_rows
     elems = query_rows * num_blocks
@@ -741,6 +767,7 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         output,
         partial_out,
         partial_lse,
+        output_gate if gated else output,
         scale * _LOG2E,
         _scalar_descale(k_scale, "k_scale"),
         _scalar_descale(v_scale, "v_scale"),
@@ -755,6 +782,8 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         selected_slots.stride(0),
         output.stride(0),
         output.stride(1),
+        output_gate.stride(0) if gated else 0,
+        output_gate.stride(1) if gated else 0,
         GROUP=group,
         NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
@@ -765,19 +794,10 @@ def launch_gluon_qsa_sparse_attention_decode_gfx950(
         QUERY_ROWS=query_rows,
         BLOCKS_PER_TILE=blocks_per_tile,
         SPLIT=use_split,
+        # The merge gates a split launch.
+        GATE=gated and not use_split,
         num_warps=num_warps,
     )
     if use_split:
-        gluon_qsa_sparse_attention_merge_gfx950[(rows, num_heads)](
-            partial_out,
-            partial_lse,
-            output,
-            num_splits,
-            output.stride(0),
-            output.stride(1),
-            NUM_HEADS=num_heads,
-            VALUE_DIM=value_dim,
-            MAX_SPLITS=triton.next_power_of_2(num_splits),
-            num_warps=2,
-        )
+        _launch_merge(partial_out, partial_lse, output, output_gate, num_splits)
     return output

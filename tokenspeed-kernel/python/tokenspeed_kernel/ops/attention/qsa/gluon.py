@@ -81,7 +81,10 @@ if current_platform().is_amd:
         # Declared for the query width it brings: ``max_seqlen_q`` then arrives
         # as given, None for prefill, which tells a prefill's rows from as many
         # one-row decode requests (the gathers' cache hint differs).
-        features=frozenset({"qsa_sparse_metadata"}),
+        # ``sigmoid_output_gate``: the kernel that stores the output (the
+        # split merge, or the attention kernel of an unsplit launch) applies
+        # ``qsa_sparse_attention``'s output gate.
+        features=frozenset({"qsa_sparse_metadata", "sigmoid_output_gate"}),
         priority=Priority.SPECIALIZED,
     )
     def gluon_qsa_sparse_attention_gfx950(
@@ -96,6 +99,7 @@ if current_platform().is_amd:
         k_scale: float | torch.Tensor | None,
         v_scale: float | torch.Tensor | None,
         sparse_metadata,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # The per-row kernel reads the slots only.
         del sparse_metadata
@@ -109,6 +113,7 @@ if current_platform().is_amd:
             metadata_capacity_rows=metadata_capacity_rows,
             k_scale=k_scale,
             v_scale=v_scale,
+            output_gate=output_gate,
         )
 
     # Prefill rows: a workgroup gathers the union of eight consecutive rows'
@@ -212,7 +217,7 @@ if current_platform().is_amd:
             "q_len": frozenset({2, 4, 8}),
             "value_head_dim": frozenset({256}),
         },
-        features=frozenset({"qsa_sparse_metadata"}),
+        features=frozenset({"qsa_sparse_metadata", "sigmoid_output_gate"}),
         priority=Priority.SPECIALIZED + 1,
     )
     def gluon_qsa_sparse_attention_decode_gfx950(
@@ -227,6 +232,7 @@ if current_platform().is_amd:
         k_scale: float | torch.Tensor | None,
         v_scale: float | torch.Tensor | None,
         sparse_metadata,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Rows come in runs of max_seqlen_q per request (uniform decode). The
         # logical blocks only find the blocks a request's rows share; the
@@ -243,6 +249,7 @@ if current_platform().is_amd:
             block_size=sparse_metadata.block_size,
             k_scale=k_scale,
             v_scale=v_scale,
+            output_gate=output_gate,
         )
 
     @register_kernel(

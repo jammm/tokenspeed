@@ -757,8 +757,9 @@ def test_qsa_dispatch_uses_router_slots_and_records_one_pd_step(
     queries = torch.zeros((2 * query_width, 16))
     topk = torch.zeros((2 * query_width, 4), dtype=torch.int32)
 
-    def sparse(q, actual_layer, actual_pool, indices, actual_ctx):
+    def sparse(q, actual_layer, actual_pool, indices, actual_ctx, gate):
         events.append("attention")
+        assert gate is None
         assert actual_layer is layer
         assert actual_pool is pool
         assert actual_ctx is ctx
@@ -2072,6 +2073,7 @@ def test_qwen4_exp_qsa_sparse_attention_reads_the_cache(
         pool,
         torch.tensor([[5, 9]], dtype=torch.int32),
         ctx,
+        None,
     )
     if mxfp8:
         with pytest.raises(NotImplementedError, match="MXFP8"):
@@ -2243,7 +2245,7 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
     ):
         for physical_slots in (slots, slots.clone()):
             actual = backend._sparse_attention(
-                q.flatten(1), layer, pool, physical_slots, ctx
+                q.flatten(1), layer, pool, physical_slots, ctx, None
             )
             torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-2)
 

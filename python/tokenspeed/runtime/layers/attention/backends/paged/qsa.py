@@ -27,6 +27,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from tokenspeed_kernel.ops.attention.qsa import (
     QSASparseMetadata,
     QSAWorkspace,
@@ -232,6 +233,12 @@ class QSAAttnBackend(MHAAttnBackend):
         # The sparse kernel reads activation-dtype queries.
         return activation
 
+    def applies_sigmoid_output_gate(self, layer: PagedAttention) -> bool:
+        # qsa_sparse_attention gates in the kernel that stores the output, or
+        # runs the separate op after where none here can; the BF16 scratch
+        # and the dense fallback run it after.
+        return True
+
     def _sparse_attention(
         self,
         q: torch.Tensor,
@@ -239,6 +246,7 @@ class QSAAttnBackend(MHAAttnBackend):
         token_to_kv_pool: CachePool,
         topk_indices: torch.Tensor,
         ctx: ForwardContext,
+        sigmoid_output_gate: torch.Tensor | None,
     ) -> torch.Tensor:
         if self.is_mxfp8:
             raise NotImplementedError(
@@ -247,7 +255,15 @@ class QSAAttnBackend(MHAAttnBackend):
         num_real = current_valid_rows()
         if num_real is not None:
             q, topk_indices = slice_to_real_tokens(num_real, q, topk_indices)
+            if sigmoid_output_gate is not None:
+                (sigmoid_output_gate,) = slice_to_real_tokens(
+                    num_real, sigmoid_output_gate
+                )
         q = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+        if sigmoid_output_gate is not None:
+            sigmoid_output_gate = sigmoid_output_gate.view(
+                -1, layer.tp_q_head_num, layer.v_head_dim
+            )
         k_cache, v_cache = token_to_kv_pool.get_kv_buffer(layer.layer_id)
         max_seqlen_q = decode_query_lengths(
             ctx,
@@ -314,7 +330,10 @@ class QSAAttnBackend(MHAAttnBackend):
                     scale=layer.scaling,
                 )
                 if output is not None:
-                    return output.reshape(rows, -1)
+                    output = output.reshape(rows, -1)
+                    if sigmoid_output_gate is not None:
+                        output = sigmoid_mul(output.contiguous(), sigmoid_output_gate)
+                    return output
             if max_seqlen_q is None:
                 metadata = self.forward_extend_metadata
                 if metadata is None:
@@ -359,8 +378,18 @@ class QSAAttnBackend(MHAAttnBackend):
             override=None,
             solution=None,
             sparse_metadata=sparse_metadata,
+            output_gate=sigmoid_output_gate,
         )
         return output.reshape(q.shape[0], -1)
+
+    @staticmethod
+    def _gated(
+        output: torch.Tensor, sigmoid_output_gate: torch.Tensor | None
+    ) -> torch.Tensor:
+        """A dense MHA output times ``sigmoid(gate)``; MHA kernels do not gate."""
+        if sigmoid_output_gate is None:
+            return output
+        return sigmoid_mul(output.contiguous(), sigmoid_output_gate)
 
     def forward_decode(
         self,
@@ -375,14 +404,20 @@ class QSAAttnBackend(MHAAttnBackend):
         # Both are required; explicit topk_indices=None selects dense MHA.
         topk_indices: torch.Tensor | None,
         ctx: ForwardContext,
+        sigmoid_output_gate: torch.Tensor | None = None,
         **kwargs,
     ):
         if topk_indices is None:
             self._reject_dense_fp4()
-            return super().forward_decode(
-                q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
+            return self._gated(
+                super().forward_decode(
+                    q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
+                ),
+                sigmoid_output_gate,
             )
-        return self._sparse_attention(q, layer, token_to_kv_pool, topk_indices, ctx)
+        return self._sparse_attention(
+            q, layer, token_to_kv_pool, topk_indices, ctx, sigmoid_output_gate
+        )
 
     def forward_extend(
         self,
@@ -397,14 +432,20 @@ class QSAAttnBackend(MHAAttnBackend):
         # Both are required; explicit topk_indices=None selects dense MHA.
         topk_indices: torch.Tensor | None,
         ctx: ForwardContext,
+        sigmoid_output_gate: torch.Tensor | None = None,
         **kwargs,
     ):
         if topk_indices is None:
             self._reject_dense_fp4()
-            return super().forward_extend(
-                q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
+            return self._gated(
+                super().forward_extend(
+                    q, k, v, layer, out_cache_loc, token_to_kv_pool, bs, **kwargs
+                ),
+                sigmoid_output_gate,
             )
-        return self._sparse_attention(q, layer, token_to_kv_pool, topk_indices, ctx)
+        return self._sparse_attention(
+            q, layer, token_to_kv_pool, topk_indices, ctx, sigmoid_output_gate
+        )
 
     def _reject_dense_fp4(self) -> None:
         if self.kv_cache_dtype is torch.float4_e2m1fn_x2:

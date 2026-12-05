@@ -51,6 +51,7 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+import tokenspeed_kernel.ops.activation.triton as activation_triton  # noqa: E402
 import tokenspeed_kernel.ops.attention.qsa  # noqa: E402,F401
 from tokenspeed_kernel.ops.attention.qsa import (  # noqa: E402
     qsa_sparse_attention,
@@ -58,6 +59,9 @@ from tokenspeed_kernel.ops.attention.qsa import (  # noqa: E402
 )
 from tokenspeed_kernel.ops.attention.qsa.metadata import (  # noqa: E402
     QSASparseMetadata,
+)
+from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (  # noqa: E402
+    gluon_qsa_sparse_attention_gfx950 as per_row_jit,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (  # noqa: E402
     gluon_qsa_sparse_attention_merge_gfx950,
@@ -261,7 +265,7 @@ def _check(output, expected):
     torch.testing.assert_close(output.float(), expected, atol=4e-3, rtol=1e-2)
 
 
-def _launch(q, pool, slots, blocks, query_rows, caches=None):
+def _launch(q, pool, slots, blocks, query_rows, caches=None, output_gate=None):
     k_cache, v_cache = caches or (pool.k_cache, pool.v_cache)
     return launch_gluon_qsa_sparse_attention_decode_gfx950(
         q,
@@ -272,6 +276,7 @@ def _launch(q, pool, slots, blocks, query_rows, caches=None):
         scale=DIM**-0.5,
         query_rows=query_rows,
         block_size=BLOCK,
+        output_gate=output_gate,
         **fp8_scales(k_cache.dtype),
     )
 
@@ -481,3 +486,125 @@ def test_decode_union_replays_in_a_captured_graph():
         )
         _check(captured[check], expected)
         assert torch.count_nonzero(captured[4 * live :]) == 0
+
+
+# The output gate: bit for bit sigmoid_mul of the ungated output, from the
+# merge of a split launch and from the attention kernel of an unsplit one
+# (more than 256 requests).
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("requests", [16, 64, 272])
+def test_decode_union_gates_like_sigmoid_mul(cache_dtype, requests):
+    from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+
+    pool = Pool(1200, cache_dtype, 21, requests, 1024)
+    generator = torch.Generator(device="cuda").manual_seed(22)
+    blocks, slots = _decode_selection(pool, [900] * requests, 4, 0.8, generator)
+    rows = slots.shape[0]
+    q = queries(rows, 23)
+    # Gate logits as the model's projection packs them: a strided view.
+    packed = (
+        torch.randn((rows, q.shape[1], 2, DIM), generator=generator, device="cuda") * 3
+    ).bfloat16()
+    packed[0, 0, 1, :4] = torch.tensor(
+        [float("inf"), float("-inf"), 90.0, -90.0], device="cuda"
+    ).bfloat16()
+    gate = packed.unbind(dim=2)[1]
+    plain = _launch(q, pool, slots, blocks, 4)
+    expected = sigmoid_mul(plain.reshape(rows, -1).clone(), gate).view_as(plain)
+    assert torch.count_nonzero(expected) > expected.numel() // 2
+    for layout in (gate, gate.contiguous()):
+        gated = _launch(q, pool, slots, blocks, 4, output_gate=layout)
+        assert torch.equal(gated.view(torch.int16), expected.view(torch.int16))
+
+
+# The gate costs no launch: a captured decode call with ``output_gate``
+# launches the attention kernels it launches without one and no separate
+# gate kernel (counted by each kernel's pre-run hook while capturing), and
+# every replay is sigmoid_mul of the ungated output, bit for bit. Per-row
+# kernel (8 requests) and union kernel (40 requests) with graph padding.
+@pytest.mark.parametrize(
+    ("requests", "expected"),
+    [
+        (8, {"gluon_qsa_sparse_attention_gfx950": 1, "merge": 1}),
+        (
+            40,
+            {
+                "gluon_qsa_sparse_attention_decode_union_gfx950": 1,
+                "gluon_qsa_sparse_attention_decode_gfx950": 1,
+                "merge": 1,
+            },
+        ),
+    ],
+)
+def test_decode_gate_adds_no_launch_to_a_captured_graph(requests, expected):
+    live = requests - 3
+    pool = Pool(1024, torch.bfloat16, 50, requests, 4096)
+    generator = torch.Generator(device="cuda").manual_seed(51)
+    blocks, slots = _decode_selection(pool, [1400] * requests, 4, 1.0, generator)
+    blocks[4 * live :] = -1
+    slots[4 * live :] = -1
+    q = queries(slots.shape[0], 52)
+    gate = (
+        torch.randn((q.shape[0], HEADS, 2, DIM), generator=generator, device="cuda") * 3
+    ).bfloat16()[:, :, 1]
+    metadata = _metadata(blocks, pool, 4)
+
+    def run(output_gate):
+        return qsa_sparse_attention(
+            q,
+            pool.k_cache,
+            pool.v_cache,
+            slots,
+            scale=DIM**-0.5,
+            max_seqlen_q=4,
+            metadata_capacity_rows=None,
+            k_scale=None,
+            v_scale=None,
+            override=None,
+            solution=None,
+            sparse_metadata=metadata,
+            output_gate=output_gate,
+        )
+
+    kernels = {
+        "gluon_qsa_sparse_attention_gfx950": per_row_jit,
+        "gluon_qsa_sparse_attention_decode_union_gfx950": (
+            gluon_qsa_sparse_attention_decode_union_gfx950
+        ),
+        "gluon_qsa_sparse_attention_decode_gfx950": (
+            gluon_qsa_sparse_attention_decode_gfx950
+        ),
+        "merge": gluon_qsa_sparse_attention_merge_gfx950,
+        "sigmoid_mul": activation_triton._sigmoid_mul_kernel,
+    }
+    run(gate)  # warm outside the count
+    launches = dict.fromkeys(kernels, 0)
+    hooks = {}
+    for name, kernel in kernels.items():
+
+        def count(*args, _name=name, **kwargs):
+            launches[_name] += 1
+
+        hooks[name] = count
+        kernel.pre_run_hooks.append(count)
+    try:
+        graph, gated = capture(lambda: run(gate))
+    finally:
+        for name, kernel in kernels.items():
+            kernel.pre_run_hooks.remove(hooks[name])
+    # capture() warms once and captures once.
+    assert launches == {name: 2 * expected.get(name, 0) for name in kernels}, launches
+    for seed in (53, 54):
+        gate.copy_(torch.randn_like(gate.float()).bfloat16() * (seed - 50))
+        q.copy_(queries(q.shape[0], seed))
+        graph.replay()
+        torch.cuda.synchronize()
+        plain = run(None)
+        reference_output = activation_triton.sigmoid_mul(
+            plain.reshape(q.shape[0], -1).clone(), gate
+        )
+        assert torch.equal(
+            gated.reshape(q.shape[0], -1).view(torch.int16),
+            reference_output.view(torch.int16),
+        )
+    assert torch.all(gated[4 * live :] == 0)

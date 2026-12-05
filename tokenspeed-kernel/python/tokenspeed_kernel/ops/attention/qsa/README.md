@@ -171,6 +171,13 @@ The corresponding default-auto QSA-chain timing comparison measured about
 24 configurations). It includes index/top-k, slot expansion and FP8 attention,
 and excludes projections, cache writes and other model/serving work.
 
+`qsa_sparse_attention(..., output_gate=gate)` returns the attention output
+times `sigmoid(gate)`, with the bits of `sigmoid_mul` over the ungated output.
+A kernel that declares the `sigmoid_output_gate` feature takes the gate and
+applies it where it stores the output (the gfx950 per-row and decode union
+kernels, in their split merge); for any other kernel the op runs `sigmoid_mul`
+after it. The gate never changes which kernel is selected.
+
 ## FP8 direct-slot prefill
 
 `cute_dsl_fp8_qsa_sparse_prefill` handles SM107 BF16 queries with E4M3FN K/V,

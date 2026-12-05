@@ -320,6 +320,13 @@ class CachePoolBinding:
         (:meth:`PagedAttention.attend`)."""
         return False
 
+    def applies_sigmoid_output_gate(self, layer: PagedAttention) -> bool:
+        """Whether ``forward`` for ``layer`` takes ``sigmoid_output_gate`` and
+        returns the output times ``sigmoid(gate)``: from the store of a
+        kernel that can gate, else by running the separate op itself
+        (:meth:`PagedAttention.attend`)."""
+        return False
+
     def query_dtype(
         self, layer: PagedAttention, forward_mode: ForwardMode, activation: torch.dtype
     ) -> torch.dtype:

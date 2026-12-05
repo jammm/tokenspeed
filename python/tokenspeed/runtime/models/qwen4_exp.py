@@ -422,6 +422,29 @@ class Qwen4ExpAttentionDecoderLayer(
             and self.indexer.can_overlap(ctx, num_rows=hidden_states.shape[0])
         )
 
+    def _attn(
+        self,
+        positions: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        gate: torch.Tensor | None,
+        ctx: ForwardContext,
+        *,
+        topk_indices: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Attention times ``sigmoid(gate)``: the layer hands the gate to its
+        attention, whose sparse kernels apply it where they store the output."""
+        return self.attn(
+            q,
+            k,
+            v,
+            positions,
+            ctx,
+            topk_indices=topk_indices,
+            sigmoid_output_gate=gate,
+        )
+
     def self_attention(
         self,
         positions: torch.Tensor,

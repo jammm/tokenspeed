@@ -2430,9 +2430,20 @@ prefills.
   in the same order, as a request's verify rows do with the indexer's
   increasing block ids, cost less (row pairs below); other orders are correct
   and cost the same as unrelated rows.
+- Optional BF16 `output_gate (tokens, q_heads, value_dim)` logits with
+  contiguous heads and any row and head strides (the model's gate is a
+  strided view of its packed Q/gate projection). The output is then
+  `sigmoid_mul` of the ungated output, bit for bit: the kernel that stores
+  the output rounds it to BF16 and multiplies by `1 / (1 + exp(-gate))` in
+  FP32 before the store. That is the merge kernel for a split launch and the
+  attention kernel for an unsplit one; the decode union kernel of the section
+  after next gates the same way. In a replayed decode graph the fold removes
+  the separate launch: 1.1-1.5 us of a 45-150 us layer chain (8 to 64
+  requests of 4 rows, 8 one-row drafts).
 - Grid and split count depend only on tensor shapes; the token count is never
   a compile key. The compile-time variants are the row-pair flag, the split
-  flag and the power-of-two bucket of the split count (merge kernel).
+  flag, the gate flag and the power-of-two bucket of the split count (merge
+  kernel); the gate's strides are runtime values.
 
 #### Algorithm
 

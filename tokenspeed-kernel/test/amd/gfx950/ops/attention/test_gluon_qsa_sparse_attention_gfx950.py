@@ -35,6 +35,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import tokenspeed_kernel.ops.attention.qsa  # noqa: E402,F401
+from tokenspeed_kernel.ops.activation.triton import sigmoid_mul  # noqa: E402
 from tokenspeed_kernel.ops.attention.qsa import qsa_sparse_attention  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (  # noqa: E402
     gluon_qsa_sparse_attention_gfx950,
@@ -414,12 +415,16 @@ def test_gluon_qsa_sparse_attention_merge_skips_splits_without_slots(
         partial_out,
         partial_lse,
         output,
+        output,
         num_splits,
         output.stride(0),
         output.stride(1),
+        0,
+        0,
         NUM_HEADS=num_heads,
         VALUE_DIM=value_dim,
         MAX_SPLITS=1 << (num_splits - 1).bit_length(),
+        GATE=False,
         num_warps=2,
     )
     # Splits weigh 2^lse (base-2 log-sum-exp); an empty split weighs zero.
@@ -429,3 +434,116 @@ def test_gluon_qsa_sparse_attention_merge_skips_splits_without_slots(
     expected = (parts * weights[..., None]).sum(dim=2)
     torch.testing.assert_close(output.double(), expected, atol=2e-2, rtol=8e-3)
     assert torch.all(output[3] == 0)
+
+
+def _packed_gate(rows, num_heads, seed):
+    """Gate logits as the model's projection packs them: a strided view
+    between the query halves, with saturating and zero logits."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    packed = (
+        torch.randn((rows, num_heads, 2, 256), generator=generator, device="cuda") * 3
+    ).bfloat16()
+    packed[0, 0, 1, :6] = torch.tensor(
+        [float("inf"), float("-inf"), 90.0, -90.0, 0.0, 1e-30], device="cuda"
+    ).bfloat16()
+    return packed.unbind(dim=2)[1]
+
+
+# The output gate: bit for bit sigmoid_mul of the ungated output, from the
+# merge of a split launch (3, 192 and 256 rows), from the attention kernel
+# of an unsplit one (1500 rows; 600 rows in pairs) and for paired rows.
+@pytest.mark.parametrize(
+    ("cache_dtype", "rows", "num_heads", "max_seqlen_q"),
+    [
+        pytest.param(torch.bfloat16, 3, 16, 1, id="split-3-bf16"),
+        pytest.param(torch.float8_e4m3fn, 192, 16, 4, id="split-192-fp8"),
+        pytest.param(torch.bfloat16, 256, 16, 4, id="split-pairs-256-bf16"),
+        pytest.param(torch.float8_e4m3fn, 600, 16, 4, id="unsplit-pairs-600-fp8"),
+        pytest.param(torch.bfloat16, 1500, 24, 1, id="unsplit-1500-bf16"),
+        pytest.param(torch.bfloat16, 40, 24, None, id="prefill-40-bf16"),
+    ],
+)
+def test_gluon_qsa_sparse_attention_gates_like_sigmoid_mul(
+    cache_dtype, rows, num_heads, max_seqlen_q
+) -> None:
+    q, k_cache, v_cache, selected = _inputs(rows, num_heads, 2, cache_dtype)
+    gate = _packed_gate(rows, num_heads, 3)
+    fp8 = cache_dtype == torch.float8_e4m3fn
+    kwargs = dict(
+        scale=256**-0.5,
+        max_seqlen_q=max_seqlen_q,
+        metadata_capacity_rows=None,
+        k_scale=1.0 if fp8 else None,
+        v_scale=1.0 if fp8 else None,
+    )
+    plain = launch_gluon_qsa_sparse_attention_gfx950(
+        q, k_cache, v_cache, selected, **kwargs
+    )
+    expected = sigmoid_mul(plain.reshape(rows, -1).clone(), gate).view_as(plain)
+    assert torch.count_nonzero(expected) > expected.numel() // 2
+    for layout in (gate, gate.contiguous()):
+        gated = launch_gluon_qsa_sparse_attention_gfx950(
+            q, k_cache, v_cache, selected, output_gate=layout, **kwargs
+        )
+        assert torch.equal(gated.view(torch.int16), expected.view(torch.int16))
+    # The op hands the gate to the kernel.
+    through_op = qsa_sparse_attention(
+        q,
+        k_cache,
+        v_cache,
+        selected,
+        override=None,
+        solution=None,
+        sparse_metadata=None,
+        output_gate=gate,
+        **kwargs,
+    )
+    assert torch.equal(through_op.view(torch.int16), expected.view(torch.int16))
+
+
+def test_gluon_qsa_sparse_attention_rejects_a_misshapen_gate() -> None:
+    q, k_cache, v_cache, selected = _inputs(3, 16, 2, torch.bfloat16)
+    kwargs = dict(
+        scale=256**-0.5,
+        max_seqlen_q=1,
+        metadata_capacity_rows=None,
+        k_scale=None,
+        v_scale=None,
+    )
+    gate = _packed_gate(3, 16, 4)
+    for bad in (gate[:2], gate.float(), gate.transpose(1, 2)):
+        with pytest.raises(ValueError, match="output gate"):
+            launch_gluon_qsa_sparse_attention_gfx950(
+                q, k_cache, v_cache, selected, output_gate=bad, **kwargs
+            )
+
+
+def test_gluon_qsa_sparse_attention_gate_does_not_recompile_per_layout() -> None:
+    kwargs = dict(
+        scale=256**-0.5,
+        max_seqlen_q=1,
+        metadata_capacity_rows=None,
+        k_scale=None,
+        v_scale=None,
+    )
+
+    def run(rows, contiguous):
+        q, k_cache, v_cache, selected = _inputs(rows, 16, 2, torch.bfloat16)
+        gate = _packed_gate(rows, 16, rows)
+        launch_gluon_qsa_sparse_attention_gfx950(
+            q,
+            k_cache,
+            v_cache,
+            selected,
+            output_gate=gate.contiguous() if contiguous else gate,
+            **kwargs,
+        )
+
+    # Warm the split (every merge width) and the unsplit variants.
+    for rows in (1, 2, 3, 5, 9, 17, 33, 65, 129, 257, 600):
+        run(rows, False)
+    with assert_no_triton_compile(
+        gluon_qsa_sparse_attention_gfx950, gluon_qsa_sparse_attention_merge_gfx950
+    ):
+        for rows in (1, 4, 7, 16, 23, 40, 63, 100, 200, 511, 513, 640):
+            run(rows, rows % 2 == 0)

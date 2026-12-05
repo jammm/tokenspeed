@@ -267,23 +267,25 @@ class Qwen4ExpDraftAttentionDecoderLayer(Qwen4ExpAttentionDecoderLayer):
                 positions, q, k, v, gate, ctx, topk_indices=topk_indices
             )
         rows = ctx.gather_ids
+        live_gate = None if gate is None else select_rows(gate, rows)
         if topk_indices is None:
             output = self.attn.attend_live_rows(q, k, v, positions, ctx)
-        else:
-            # Sparse QSA attends the live rows in the round's own mode.
-            ctx.draft_narrowing.publish_accepted_prefix()
-            q = self.attn.prologue(q, k, v, positions, ctx).q
-            output = self.attn(
-                select_rows(q, rows),
-                k=None,
-                v=None,
-                positions=None,
-                ctx=ctx,
-                topk_indices=select_rows(topk_indices, rows),
-            )
-        if gate is not None:
-            sigmoid_mul(output, select_rows(gate, rows))
-        return output
+            if live_gate is not None:
+                sigmoid_mul(output, live_gate)
+            return output
+        # Sparse QSA attends the live rows in the round's own mode, and gates
+        # them where it stores the output.
+        ctx.draft_narrowing.publish_accepted_prefix()
+        q = self.attn.prologue(q, k, v, positions, ctx).q
+        return self.attn(
+            select_rows(q, rows),
+            k=None,
+            v=None,
+            positions=None,
+            ctx=ctx,
+            topk_indices=select_rows(topk_indices, rows),
+            sigmoid_output_gate=live_gate,
+        )
 
     def write_kv(
         self,
