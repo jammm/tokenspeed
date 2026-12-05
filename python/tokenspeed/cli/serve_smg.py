@@ -106,6 +106,13 @@ DEFAULT_SMG_LOG_LEVEL = "warn"
 # which happens to share the "passthrough" string but configures an unrelated
 # flag (--reasoning-parser).
 DEFAULT_SMG_POLICY = "passthrough"
+# With several attention-DP ranks the gateway registers one worker per rank
+# and its policy places each request on a rank; ``passthrough`` would send
+# every request to the first rank. ``least_load`` places by the gateway's own
+# estimate of the work in flight on each rank, so it splits a burst evenly and
+# refills a rank whose requests finished first (``round_robin`` splits a
+# burst evenly too but leaves such a rank short).
+DEFAULT_SMG_DP_POLICY = "least_load"
 # smg reliability and background load-monitoring knobs we always want disabled
 # when launched under ts serve. These are tokenspeed-internal defaults: not
 # surfaced via the ts CLI, not routed through split_argv. This is independent
@@ -260,15 +267,25 @@ def _gateway_args_with_smg_disable_defaults(gateway_args: list[str]) -> list[str
     return result
 
 
-def _gateway_args_with_default_policy(gateway_args: list[str]) -> list[str]:
-    """Front smg's single backend with the ``passthrough`` routing policy.
+def _gateway_args_with_default_policy(
+    gateway_args: list[str], *, engine_count: int
+) -> list[str]:
+    """Pick smg's routing policy from the engine's attention-DP rank count.
 
-    ``ts serve`` always orchestrates exactly one engine endpoint, so smg's binary
-    default (``cache_aware``) is pure overhead here: it runs the load-aware worker
-    monitor and subscribes to the engine's KV events. The ``passthrough`` policy
-    (smg#1797) forwards every request to the single healthy worker with no
-    load-aware routing or KV-event subscription. Separately,
-    ``--disable-load-monitoring`` turns off smg's background engine-load polling.
+    ``ts serve`` always orchestrates exactly one engine endpoint. With one
+    rank, smg's binary default (``cache_aware``) is pure overhead: it runs the
+    load-aware worker monitor and subscribes to the engine's KV events. The
+    ``passthrough`` policy (smg#1797) forwards every request to the single
+    healthy worker with no load-aware routing or KV-event subscription.
+    Separately, ``--disable-load-monitoring`` turns off smg's background
+    engine-load polling.
+
+    With several attention-DP ranks (``engine_count`` > 1) the gateway
+    registers one worker per rank, and ``passthrough`` would leave every rank
+    but the first idle: the default is then ``DEFAULT_SMG_DP_POLICY``
+    (``least_load``), which places each request on the rank with the least
+    work in flight. smg feeds a load-aware policy whatever
+    ``--disable-load-monitoring`` says.
 
     Default-when-unset: an explicit operator ``--policy`` is preserved.
 
@@ -280,7 +297,8 @@ def _gateway_args_with_default_policy(gateway_args: list[str]) -> list[str]:
     """
     if _operator_policy(gateway_args) is not None:
         return gateway_args
-    return [*gateway_args, "--policy", DEFAULT_SMG_POLICY]
+    policy = DEFAULT_SMG_DP_POLICY if engine_count > 1 else DEFAULT_SMG_POLICY
+    return [*gateway_args, "--policy", policy]
 
 
 _TOKENIZER_CACHE_FLAGS = (
@@ -729,12 +747,14 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
 
 
 def _gateway_args_with_defaults(
-    gateway_args: list[str], tokenizer: str | None = None
+    gateway_args: list[str], tokenizer: str | None = None, *, engine_count: int
 ) -> list[str]:
     gateway_args = _gateway_args_with_default_port(gateway_args)
     gateway_args = _gateway_args_with_default_reasoning_parser(gateway_args, tokenizer)
     gateway_args = _gateway_args_with_smg_disable_defaults(gateway_args)
-    gateway_args = _gateway_args_with_default_policy(gateway_args)
+    gateway_args = _gateway_args_with_default_policy(
+        gateway_args, engine_count=engine_count
+    )
     gateway_args = _gateway_args_with_default_tokenizer_cache(gateway_args)
     return _gateway_args_with_default_log_level(gateway_args)
 
@@ -1117,16 +1137,17 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
         if model_id is not None:
             _prewarm_hf_tokenizer(model_id)
         tokenizer = _template_tokenizer(gateway_args)
-    gateway_args = _gateway_args_with_defaults(gateway_args, tokenizer)
-    gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
-    user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
-    user_port = int(_get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT)))
-
     try:
         layout = _engine_layout(engine_args)
     except ServeConfigError as error:
         sys.stderr.write(f"ts serve: {error}\n")
         sys.exit(2)
+    gateway_args = _gateway_args_with_defaults(
+        gateway_args, tokenizer, engine_count=layout.count
+    )
+    gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
+    user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
+    user_port = int(_get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT)))
     if node_rank == 0:
         rc = asyncio.run(
             run_smg(

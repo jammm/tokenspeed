@@ -121,19 +121,35 @@ def test_gateway_args_preserve_user_reasoning_parser():
 
 
 def test_gateway_args_default_policy_is_passthrough():
-    gateway_args = _gateway_args_with_default_policy(["--model", "/tmp/x"])
+    gateway_args = _gateway_args_with_default_policy(
+        ["--model", "/tmp/x"], engine_count=1
+    )
 
     assert gateway_args == ["--model", "/tmp/x", "--policy", "passthrough"]
 
 
-def test_gateway_args_preserve_user_policy():
-    gateway_args = _gateway_args_with_default_policy(["--policy", "round_robin"])
+@pytest.mark.parametrize("engine_count", [2, 4])
+def test_gateway_args_default_policy_spreads_requests_over_dp_ranks(engine_count):
+    """Each attention-DP rank registers as a worker; ``passthrough`` would
+    send every request to the first one."""
+    gateway_args = _gateway_args_with_default_policy(
+        ["--model", "/tmp/x"], engine_count=engine_count
+    )
 
-    assert gateway_args == ["--policy", "round_robin"]
+    assert gateway_args == ["--model", "/tmp/x", "--policy", "least_load"]
+
+
+@pytest.mark.parametrize("engine_count", [1, 2])
+def test_gateway_args_preserve_user_policy(engine_count):
+    gateway_args = _gateway_args_with_default_policy(
+        ["--policy", "passthrough"], engine_count=engine_count
+    )
+
+    assert gateway_args == ["--policy", "passthrough"]
 
 
 def test_gateway_args_defaults_include_port_and_reasoning_parser():
-    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"])
+    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"], engine_count=1)
 
     # No --prometheus-port here: run_smg allocates it right before
     # spawn_gateway so the port cannot be lost during engine startup (see
@@ -160,7 +176,7 @@ def test_gateway_args_defaults_include_port_and_reasoning_parser():
 def test_gateway_args_defaults_inject_passthrough_policy():
     """``ts serve`` fronts a single backend, so the default routing policy is
     ``passthrough`` (no load balancing / monitoring / KV-event subscription)."""
-    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"])
+    gateway_args = _gateway_args_with_defaults(["--model", "/tmp/x"], engine_count=1)
 
     assert "--policy" in gateway_args
     idx = gateway_args.index("--policy")
@@ -170,7 +186,7 @@ def test_gateway_args_defaults_inject_passthrough_policy():
 def test_gateway_args_defaults_preserve_user_policy():
     """An explicit operator ``--policy`` is never overridden by the default."""
     gateway_args = _gateway_args_with_defaults(
-        ["--model", "/tmp/x", "--policy", "round_robin"]
+        ["--model", "/tmp/x", "--policy", "round_robin"], engine_count=1
     )
 
     # Exactly one --policy (default not appended on top of the explicit value).
@@ -339,7 +355,7 @@ def test_gateway_defaults_pipeline_for_cache_aware():
     # keeps the other disable defaults, does not duplicate --policy, and does
     # NOT auto-inject --dp-aware (wheel-pin lockstep is the operator's call).
     gateway_args = _gateway_args_with_defaults(
-        ["--model", "/tmp/x", "--policy", "cache_aware"]
+        ["--model", "/tmp/x", "--policy", "cache_aware"], engine_count=1
     )
 
     assert "--disable-load-monitoring" not in gateway_args
@@ -357,7 +373,7 @@ def test_gateway_defaults_pipeline_for_cache_aware_equals_form():
     # flag spelling, or clap's last-wins silently reverts the operator's
     # policy to passthrough while load monitoring stays on.
     gateway_args = _gateway_args_with_defaults(
-        ["--model", "/tmp/x", "--policy=cache_aware"]
+        ["--model", "/tmp/x", "--policy=cache_aware"], engine_count=1
     )
 
     # No bare "--policy <value>" pair may be appended; the operator's
@@ -570,7 +586,7 @@ def test_kimi_k3_default_reasoning_parser_survives_gateway_defaults():
         ["--model", model],
         ["--model", model],
     )
-    gateway_args = _gateway_args_with_defaults(gateway_args)
+    gateway_args = _gateway_args_with_defaults(gateway_args, engine_count=1)
 
     # Exactly one reasoning parser, and it is the Kimi K3 default — the
     # generic passthrough reasoning-parser default must not be layered on top.
@@ -625,7 +641,7 @@ def test_muse_spark_defaults_survive_gateway_defaults():
         ["--model", MUSE_SPARK_MODEL_ID],
         ["--model", MUSE_SPARK_MODEL_ID],
     )
-    gateway_args = _gateway_args_with_defaults(gateway_args)
+    gateway_args = _gateway_args_with_defaults(gateway_args, engine_count=1)
 
     assert gateway_args.count("--parser") == 1
     assert _get_from_args(gateway_args, "--parser") == MUSE_SPARK_GATEWAY_PARSER
@@ -1561,6 +1577,50 @@ def test_run_smg_from_args_applies_kimi_k3_parser_defaults(monkeypatch):
         "--tool-call-parser",
         KIMI_K3_TOOL_CALL_PARSER,
     ]
+
+
+@pytest.mark.parametrize(
+    "ranks,argv,policy",
+    [
+        (1, ["--model", "/tmp/x"], "passthrough"),
+        (2, ["--model", "/tmp/x"], "least_load"),
+        (4, ["--model", "/tmp/x"], "least_load"),
+        (4, ["--model", "/tmp/x", "--policy", "round_robin"], "round_robin"),
+    ],
+)
+def test_run_smg_from_args_routes_over_every_dp_rank(monkeypatch, ranks, argv, policy):
+    """The gateway's default policy follows the engine's attention-DP rank
+    count: one rank takes every request, several share them."""
+    captured = {}
+
+    async def fake_run_smg(**kwargs):
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr("tokenspeed.cli.serve_smg.print_logo", lambda: None)
+    monkeypatch.setattr(
+        "tokenspeed.cli.serve_smg._check_serve_extra_installed", lambda: None
+    )
+    monkeypatch.setattr(
+        "tokenspeed.cli.serve_smg._prewarm_hf_tokenizer", lambda _: None
+    )
+    monkeypatch.setattr("tokenspeed.cli.serve_smg.run_smg", fake_run_smg)
+    monkeypatch.setattr(
+        "tokenspeed.cli.serve_smg._engine_layout", lambda _: EngineLayout(ranks, None)
+    )
+
+    from argparse import Namespace
+
+    from tokenspeed.cli.serve_smg import run_smg_from_args
+
+    with pytest.raises(SystemExit) as exc:
+        run_smg_from_args(Namespace(), argv)
+
+    assert exc.value.code == 0
+    gateway_args = captured["gateway_args"]
+    assert gateway_args.count("--policy") == 1
+    assert _get_from_args(gateway_args, "--policy") == policy
+    assert captured["layout"] == EngineLayout(ranks, None)
 
 
 def test_run_smg_from_args_applies_muse_spark_defaults(monkeypatch):
