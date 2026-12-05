@@ -113,10 +113,6 @@ def test_empty_inputs(device):
         assert actual.device.type == device.type
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize("num_rows", [1, 8, 16, 17, 64])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 def test_select_rows_equals_index_select(device, num_rows, index_dtype):
@@ -134,3 +130,7 @@ def test_select_rows_equals_index_select(device, num_rows, index_dtype):
         selected = _MODULE.select_rows(values, rows)
         assert selected.is_contiguous()
         assert torch.equal(selected, values.index_select(0, rows.long()))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

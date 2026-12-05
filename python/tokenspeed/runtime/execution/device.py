@@ -724,8 +724,9 @@ class DeviceHandle:
                 executor.default_stream.wait_stream(executor.execution_stream)
             # Behind the store fence, the copies and (through the wait above)
             # the zeroing and the forwards in flight: the default stream is
-            # the prerequisite the loads order after. Every plan makes the call, with a load or not: it points the
-            # layerwise load waits at this plan's load or at none, so neither
+            # the prerequisite the loads order after. Every plan makes the
+            # call, with a load or not: it points the layerwise load waits at
+            # this plan's load or at none, so neither
             # an eager layer nor a prefill graph replay of this plan waits on
             # an earlier plan's load. Without cache ops it enqueues nothing,
             # and a draft round still pending from the previous forward began
@@ -739,8 +740,8 @@ class DeviceHandle:
         # may grant one to a landing), the stores reading the victims this
         # plan regranted, its copies and its zeroing, all behind the default
         # stream once it waits on the execution stream below, and this plan's
-        # Host loads of the request's local hit
-        # below the landing: the request's first forward runs in a later plan,
+        # Host loads of the request's local hit below the landing: the
+        # request's first forward runs in a later plan,
         # whose layerwise load waits name only that plan's loads. The
         # landing's own blocks are never zeroed, copied or loaded into.
         landing_fences = []

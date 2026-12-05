@@ -1438,17 +1438,11 @@ Add to the one-GPU flags:
   per GPU: 98 to 102% by decode cycle time).
 - `--max-num-seqs` is the server's total: each GPU serves `max-num-seqs /
   GPUs` requests. `--max-cudagraph-capture-size` stays the per-GPU count.
-- `ts serve` starts its gateway with `--policy least_load` for such a
-  server: every request goes to the GPU with the least work in flight. A
-  burst of simultaneous requests normally splits evenly; the gateway reads
-  the loads before it counts the requests it is placing, so a burst can
-  occasionally land a few requests uneven. `--policy round_robin` splits a
-  burst exactly but does not refill the GPU that drained first.
-- Each GPU has its own prefix cache; a follow-up turn reuses its prefix only
-  on the GPU that served the earlier turn. For multi-turn traffic add the
-  gateway's `--sticky-sessions` and send one `x-smg-routing-key` header
-  value per conversation. The bundled gateway does not route on a
-  `data_parallel_rank` request field.
+- Request routing across the GPUs (the gateway's default `least_load`
+  policy) and per-GPU prefix caches (`--sticky-sessions` for multi-turn
+  traffic) are described in
+  [Full replicas under attention DP](../serving/parallelism.md#full-replicas-under-attention-dp)
+  and the paragraph before it.
 - One TP1 server per GPU behind your own router performs the same; one
   server gives a single endpoint and one process to manage.
 

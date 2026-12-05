@@ -2853,8 +2853,9 @@ increasing order rather than by score.
 - Selection from group maxima. A row's program reads the row twice at the
   rate one CU keeps in flight, whatever the batch: 42 us a call at 512k
   tokens (rows of 128k scores, 8 verify requests) and 87 us at 1M (6
-  requests) in the decode profile, against 11 us at 400 tokens. With the
-  score kernel's `group_max` (the registered scores attach it to the tensor
+  requests) in a Qwen4-35B-A3B MTP decode step, against 11 us at 400
+  tokens. With the score kernel's `group_max` (the registered scores attach
+  it to the tensor
   they return, with the counts it covers; the registered selection uses it
   for that tensor and those counts only), rows longer than 32768 columns
   replace steps 1 and 2 (`_list_group_candidates`):
@@ -2874,7 +2875,7 @@ increasing order rather than by score.
   (more than 4032 groups or candidates, more than 1984 tightened groups) or
   a `topk`-th maximum in the last bucket takes the recovery over the whole
   row. Per row, 2 x 32 KB of maxima and about 32 KB of scores at 512k tokens
-  instead of 2 x 512 KB. On dumped decode scores the tightened bound leaves
+  instead of 2 x 512 KB. On Qwen4-35B-A3B decode scores the tightened bound leaves
   861-1815 candidates at 128k-1M tokens (the bucket edge alone up to 3400,
   and groups of 32 overflow the list). Selection alone, events: 32 rows of
   128k scores 47 -> 24 us, 24 rows of 260k 80 -> 27.5 us, 8 rows (chunked
@@ -3650,9 +3651,9 @@ chunk ends broadcast to every lane, which counts the sequences ending at or
 before its slot. The prepare grid covers `ceil(T / 64) + N - 1` chunks, which
 bounds the chunks of any lengths summing to at most `T`, head-major, so the
 programs past the live chunks come last; each reads its chunk from the plan
-with two scalar loads, as main's host chunk index is read, and those past
-the live chunks exit. Chunks are counted from each sequence's own start, as
-before, so padding never moves a chunk boundary.
+with two scalar loads, as the host-bounds path reads its chunk index, and
+those past the live chunks exit. Chunks are counted from each sequence's own
+start, as before, so padding never moves a chunk boundary.
 
 Whether a sequence splits into time groups, and into how many, is decided
 per sequence on device: a sequence of at least 24 chunks gets
