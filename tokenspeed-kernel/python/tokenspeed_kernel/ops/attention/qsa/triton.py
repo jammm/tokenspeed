@@ -1843,9 +1843,13 @@ def triton_qsa_block_scores(
     *,
     page_size: int,
     queries_per_request: int | None,
+    block_topk: int | None,
     enable_pdl: bool,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Portable QSA block scoring; see ``qsa_block_scores``."""
+
+    # The portable selection reads the scores alone: no group maxima.
+    del block_topk
 
     rows = query.shape[0]
     num_blocks = page_table.shape[1] * page_size
@@ -1945,7 +1949,7 @@ def triton_qsa_block_scores(
         sm_count,
     )
     kernel[grid](*args, *constants.values())
-    return logits
+    return logits, None
 
 
 def triton_qsa_block_topk_select(
@@ -1953,9 +1957,12 @@ def triton_qsa_block_topk_select(
     topk: int,
     *,
     lengths: torch.Tensor,
+    group_max: torch.Tensor | None,
     enable_pdl: bool,
 ) -> torch.Tensor:
     """Length-aware Triton selection; see ``qsa_block_topk_select``."""
+    if group_max is not None:
+        raise ValueError("The Triton QSA block selection takes no group maxima")
     return triton_topk_from_logits(
         logits, topk, seq_lens=lengths, enable_pdl=_is_nvidia and enable_pdl
     )

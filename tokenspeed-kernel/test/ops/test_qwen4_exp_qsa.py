@@ -1702,6 +1702,7 @@ def test_qwen4_exp_qsa_registered_selection_reads_strided_scores_and_lengths(
         scores,
         topk,
         lengths=lengths,
+        group_max=None,
         enable_pdl=False,
         override=None,
         solution="triton",
@@ -1726,7 +1727,7 @@ def test_qwen4_exp_qsa_registered_selection_ignores_uninitialized_tails(
     table = torch.arange(1, columns + 1, device=device, dtype=torch.int32)[None]
     requests = torch.zeros(rows, device=device, dtype=torch.int64)
     complete = torch.tensor([0, 1, 129, 513], device=device, dtype=torch.int32)
-    scores = qsa_api.qsa_block_scores(
+    scores, group_max = qsa_api.qsa_block_scores(
         query,
         keys,
         table,
@@ -1734,16 +1735,20 @@ def test_qwen4_exp_qsa_registered_selection_ignores_uninitialized_tails(
         complete,
         page_size=page_size,
         queries_per_request=rows,
+        block_topk=None,
         enable_pdl=False,
         override=None,
         solution="triton",
     )
+    # The portable scores come without group maxima.
+    assert group_max is None
     valid = torch.arange(scores.shape[1], device=device)[None, :] < complete[:, None]
     scores.masked_fill_(~valid, float("nan"))
     selected = qsa_api.qsa_block_topk_select(
         scores,
         topk,
         lengths=complete,
+        group_max=None,
         enable_pdl=False,
         override=None,
         solution="triton",

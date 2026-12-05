@@ -275,17 +275,19 @@ if current_platform().is_amd:
         *,
         page_size: int,
         queries_per_request: int | None,
+        block_topk: int | None,
         enable_pdl: bool,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # GFX950 has no programmatic dependent launch.
         del enable_pdl
-        # Long score rows also get their group maxima, which the selection
-        # below reads instead of most scores. They ride on the returned
-        # tensor with the counts they cover: the selection uses them only
-        # for that very tensor and those counts, so the scores must not be
-        # edited in between (or the attribute dropped).
-        shape = qsa_score_group_max_shape(
-            query.shape[0], page_table.shape[1] * page_size
+        # Long score rows that a selection follows also get their group
+        # maxima, which that selection reads instead of most scores.
+        shape = (
+            None
+            if block_topk is None
+            else qsa_score_group_max_shape(
+                query.shape[0], page_table.shape[1] * page_size, block_topk
+            )
         )
         group_max = (
             None
@@ -305,9 +307,7 @@ if current_platform().is_amd:
             # whether maxima are stored: startup compiles both kinds.
             warm_variants=is_warming_up(),
         )
-        if group_max is not None:
-            scores.qsa_group_max = (group_max, complete_blocks)
-        return scores
+        return scores, group_max
 
     @register_kernel(
         "attention",
@@ -330,16 +330,16 @@ if current_platform().is_amd:
         topk: int,
         *,
         lengths: torch.Tensor,
+        group_max: torch.Tensor | None,
         enable_pdl: bool,
     ) -> torch.Tensor:
         # GFX950 selection uses per-CTA scratch and has no PDL dependency wait.
         del enable_pdl
-        group_max, counts = getattr(logits, "qsa_group_max", (None, None))
         return launch_gluon_qsa_block_topk_select_gfx950(
             logits,
             topk,
             lengths=lengths,
-            group_max=group_max if counts is lengths else None,
+            group_max=group_max,
             warm_variants=is_warming_up(),
         )
 

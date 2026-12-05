@@ -520,10 +520,11 @@ def qsa_block_scores(
     *,
     page_size: int,
     queries_per_request: int | None,
+    block_topk: int | None,
     enable_pdl: bool,
     override: str | None,
     solution: str | None,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Score each query row's complete compressed QSA blocks.
 
     Args:
@@ -537,14 +538,21 @@ def qsa_block_scores(
         queries_per_request: Uniform consecutive rows per request, or None
             for ragged layouts; implementations may share key tiles within
             these runs.
+        block_topk: Blocks that ``qsa_block_topk_select`` will take per row
+            from these scores, or None when no selection follows.
         enable_pdl: Use programmatic dependent launch where supported.
         override: Optional registered kernel name.
         solution: Optional kernel solution.
 
     Returns:
-        FP32 scores shaped ``[rows, pages * page_size]``: the summed ReLU of
-        the head dot products below each row's ``complete_blocks``. Later
-        columns are unspecified; selectors must receive ``complete_blocks``.
+        ``(scores, group_max)``. ``scores`` are FP32 shaped ``[rows, pages *
+        page_size]``: the summed ReLU of the head dot products below each
+        row's ``complete_blocks``. Later columns are unspecified; selectors
+        must receive ``complete_blocks``. ``group_max`` is None, or the
+        maxima of consecutive scores that the same solution's
+        ``qsa_block_topk_select`` reads to select ``block_topk`` of these
+        scores below ``complete_blocks`` faster; a solution chooses whether
+        to compute them.
     """
 
     kernel = select_kernel(
@@ -567,6 +575,7 @@ def qsa_block_scores(
         complete_blocks,
         page_size=page_size,
         queries_per_request=queries_per_request,
+        block_topk=block_topk,
         enable_pdl=enable_pdl,
     )
 
@@ -576,6 +585,7 @@ def qsa_block_topk_select(
     topk: int,
     *,
     lengths: torch.Tensor,
+    group_max: torch.Tensor | None,
     enable_pdl: bool,
     override: str | None,
     solution: str | None,
@@ -588,6 +598,10 @@ def qsa_block_topk_select(
         topk: Blocks selected per row.
         lengths: Per-row count of scored columns in ``[0, cols]``.
             Later columns may be uninitialized.
+        group_max: The group maxima ``qsa_block_scores`` returned with
+            ``logits`` for this ``topk`` and these ``lengths``, or None to
+            select from the scores alone. The ids selected are the same. A
+            solution that takes none rejects them.
         enable_pdl: Use programmatic dependent launch where supported.
         override: Optional registered kernel name.
         solution: Optional kernel solution.
@@ -621,6 +635,7 @@ def qsa_block_topk_select(
         logits,
         topk,
         lengths=lengths,
+        group_max=group_max,
         enable_pdl=enable_pdl,
     )
 
@@ -872,7 +887,7 @@ def qwen4_exp_qsa_block_topk(
             )
 
     if path == "logits":
-        scores = qsa_block_scores(
+        scores, group_max = qsa_block_scores(
             query,
             key_cache,
             page_table,
@@ -880,6 +895,7 @@ def qwen4_exp_qsa_block_topk(
             complete_blocks,
             page_size=page_size,
             queries_per_request=queries_per_request,
+            block_topk=block_topk,
             enable_pdl=enable_pdl,
             solution=solution,
             override=override,
@@ -888,6 +904,7 @@ def qwen4_exp_qsa_block_topk(
             scores,
             block_topk,
             lengths=complete_blocks,
+            group_max=group_max,
             enable_pdl=enable_pdl,
             solution=solution,
             override=override,

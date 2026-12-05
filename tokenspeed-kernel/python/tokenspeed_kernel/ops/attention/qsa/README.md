@@ -62,12 +62,13 @@ fit `max_partial_bytes` with the gfx950 logits kernels, so both paths select
 the same blocks there (see the gfx950 QSA indexer section of
 `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md`).
 
-On gfx950, `qsa_block_scores` over more than 32768 columns also computes each
-row's maxima of 16 consecutive scores and leaves them on the returned tensor
-(`qsa_group_max`, with the `complete_blocks` tensor they cover).
-`qsa_block_topk_select` reads long rows through them when it is given that
-tensor and those counts, and selects the same ids; scores edited in between
-must drop the attribute.
+`qsa_block_scores` returns `(scores, group_max)`. On gfx950, scores of more
+than 32768 columns that a selection of `block_topk` follows also get each
+row's maxima of 16 consecutive scores; other solutions and shapes return
+None. `qsa_block_topk_select` takes them as `group_max`, with the same
+`lengths`, reads long rows through them and selects the same ids. The
+`logits` path of `qwen4_exp_qsa_block_topk` passes them from one op to the
+other; a caller that edits the scores in between passes None.
 
 The Blackwell CuTe implementation under `thirdparty/cute_dsl/_qsa_stream_topk/`
 computes BF16 dot products with FP32 accumulation, clamps each head at zero,

@@ -2758,10 +2758,11 @@ increasing order rather than by score.
     stored one iteration late with masked buffer stores, because gfx950
     counts stores and loads on one counter.
   - With a `group_max` destination (`qsa_score_group_max_shape`: score
-    widths above 32768 columns), requests with more than 32768 blocks to
-    score also get, per row, the maximum of each 16 consecutive scores below
-    the row's `complete_blocks`, which the selection of such rows reads
-    instead of the scores (below). A warp's share of a tile holds whole
+    widths above 32768 columns, selecting at most 2048 a row), requests with
+    more than 32768 blocks to score also get, per row, the maximum of each
+    16 consecutive scores below the row's `complete_blocks`, which the
+    selection of such rows reads instead of the scores (below). A warp's
+    share of a tile holds whole
     groups, so the maxima reduce within the wave; a chunk's (four tiles')
     maxima wait in LDS and are stored after its last tile, ahead of the next
     chunk's slot loads. They fill parts of cache lines, and such a store
@@ -2854,10 +2855,10 @@ increasing order rather than by score.
   rate one CU keeps in flight, whatever the batch: 42 us a call at 512k
   tokens (rows of 128k scores, 8 verify requests) and 87 us at 1M (6
   requests) in a Qwen4-35B-A3B MTP decode step, against 11 us at 400
-  tokens. With the score kernel's `group_max` (the registered scores attach
-  it to the tensor
-  they return, with the counts it covers; the registered selection uses it
-  for that tensor and those counts only), rows longer than 32768 columns
+  tokens. With the score kernel's `group_max` (the registered scores return
+  it next to the scores and the `logits` path passes it to the registered
+  selection; `qsa_score_group_max_shape` decides for a score width and
+  `topk` whether there are any), rows longer than 32768 columns
   replace steps 1 and 2 (`_list_group_candidates`):
   a. the histogram of step 1 over the row's group maxima (1/16 of the row)
      gives the bucket of the `topk`-th largest maximum;

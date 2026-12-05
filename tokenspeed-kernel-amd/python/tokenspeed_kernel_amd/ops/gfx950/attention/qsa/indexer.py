@@ -1865,15 +1865,20 @@ def launch_gluon_qsa_block_scores_gfx950(
     )
 
 
-def qsa_score_group_max_shape(rows: int, cols: int) -> tuple[int, int] | None:
-    """Shape of the group maxima that speed up selecting from ``cols`` scores.
+def qsa_score_group_max_shape(
+    rows: int, cols: int, topk: int
+) -> tuple[int, int] | None:
+    """Shape of the group maxima that speed up selecting ``topk`` of ``cols`` scores.
 
-    ``None`` when rows of at most ``cols`` scores are selected as fast
-    without them. Pass an FP32 tensor of this shape as ``group_max`` to
+    ``None`` when the selection takes no maxima: rows of at most ``cols``
+    scores are selected as fast without them, and a row of fewer than
+    ``topk`` groups has no bound from its maxima. Otherwise pass an FP32
+    tensor of this shape as ``group_max`` to
     :func:`launch_gluon_qsa_block_scores_gfx950` and then, with the same
-    valid counts, to :func:`launch_gluon_qsa_block_topk_select_gfx950`.
+    valid counts and ``topk``, to
+    :func:`launch_gluon_qsa_block_topk_select_gfx950`.
     """
-    if cols <= _SELECT_GROUP_MIN_COLS:
+    if cols <= _SELECT_GROUP_MIN_COLS or topk * _SCORE_GROUP > _SELECT_GROUP_MIN_COLS:
         return None
     # Whole 16-byte loads per row.
     return rows, triton.cdiv(cols, 4 * _SCORE_GROUP) * 4
@@ -2021,7 +2026,8 @@ def launch_gluon_qsa_block_topk_select_gfx950(
             contiguous last dimension.
         group_max: Optional FP32 tensor shaped
             :func:`qsa_score_group_max_shape` with 16-byte aligned,
-            contiguous rows: for rows of more than 32768 valid columns, the
+            contiguous rows; a width and ``topk`` without such a shape take
+            none. For rows of more than 32768 valid columns, the
             maximum of each 16 consecutive scores below the valid count, as
             :func:`launch_gluon_qsa_block_scores_gfx950` stores them. Those
             rows then read the maxima and the scores of about ``topk`` groups
@@ -2060,8 +2066,14 @@ def launch_gluon_qsa_block_topk_select_gfx950(
     has_lengths = lengths is not None
     stride_len = lengths.stride(0) if has_lengths else 0
     if group_max is not None:
+        shape = qsa_score_group_max_shape(rows, cols, topk)
+        if shape is None:
+            raise ValueError(
+                f"QSA selection of {topk} from {cols} scores takes no group "
+                "maxima (qsa_score_group_max_shape)"
+            )
         if (
-            group_max.shape != qsa_score_group_max_shape(rows, cols)
+            group_max.shape != shape
             or group_max.dtype != torch.float32
             or group_max.stride(-1) != 1
             or group_max.stride(0) % 4
@@ -2071,9 +2083,6 @@ def launch_gluon_qsa_block_topk_select_gfx950(
                 "QSA group maxima must be FP32, shaped "
                 "qsa_score_group_max_shape, with 16-byte aligned rows"
             )
-        # A row of fewer than topk groups has no bound from its maxima.
-        if topk * _SCORE_GROUP > _SELECT_GROUP_MIN_COLS:
-            group_max = None
     if warm_variants:
         _warm_select_variants(logits, lengths, selected, topk)
     # Group maxima replace the chunk passes.
@@ -2218,7 +2227,7 @@ def launch_gluon_qsa_block_topk_stream_gfx950(
         (chunk_rows, num_blocks), dtype=torch.float32, device=query.device
     )
     # Long rows are selected from their group maxima.
-    shape = qsa_score_group_max_shape(chunk_rows, num_blocks)
+    shape = qsa_score_group_max_shape(chunk_rows, num_blocks, block_topk)
     group_max = (
         None
         if shape is None
