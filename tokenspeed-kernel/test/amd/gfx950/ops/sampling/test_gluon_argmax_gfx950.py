@@ -165,7 +165,35 @@ def test_argmax_writes_into_strided_caller_buffer(out_dtype):
     torch.testing.assert_close(out.long(), torch.argmax(x, dim=-1), atol=0, rtol=0)
 
 
-# M=16 routes through split scratch; M=256 is a one-stage launch without it.
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 streams tiles per thread")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_argmax_ties_and_infinities_along_one_thread(dtype):
+    """A thread keeps the best of the columns it loads, one tile after the
+    other: an equal value a tile later must not replace the first one, a
+    larger one must, -inf is a number, and NaNs before or after it are not."""
+    tile = argmax_impl._TILE
+    N = MODEL_VOCABS["dsv4"]
+    x = torch.full((6, N), -5.0, device="cuda", dtype=dtype)
+    x[0, 3 + tile] = 2.0
+    x[0, 3 + 2 * tile] = 2.0
+    x[1, 9] = 1.0
+    x[1, 9 + tile] = 4.0
+    x[2].fill_(float("nan"))
+    x[2, 11 + tile] = -float("inf")
+    x[2, 11 + 3 * tile] = -float("inf")
+    x[3].fill_(-float("inf"))
+    x[3, 0] = float("nan")
+    x[4, N - 1] = 7.0
+    x[4, N - 1 - tile] = 7.0
+    x[5, 5 * tile] = float("nan")
+    x[5, 5 * tile + 1] = -4.0
+    expected = [3 + tile, 9 + tile, 11 + tile, 1, N - 1 - tile, 5 * tile + 1]
+    for rows in (6, 40, 70):
+        out = _argmax(x.repeat(rows // 6 + 1, 1)[:rows], out=None)
+        assert out.tolist() == (expected * (rows // 6 + 1))[:rows]
+
+
+# Both row counts run the split launch and the reduce launch from scratch.
 @pytest.mark.parametrize("M", [16, 256])
 def test_argmax_out_buffer_under_cuda_graph(M):
     N = MODEL_VOCABS["dsv4"]
@@ -365,8 +393,7 @@ def test_warmup_covers_every_row_tier_and_output_dtype():
     logits = torch.randn(256, vocab, device="cuda", dtype=torch.bfloat16)
     kernels = (
         argmax_impl.gluon_argmax_gfx950,
-        argmax_impl.gluon_argmax_split_fixed_block_gfx950,
-        argmax_impl.gluon_argmax_split_fixed_count_gfx950,
+        argmax_impl.gluon_argmax_reduce_gfx950,
     )
 
     def run(rows: int) -> None:
