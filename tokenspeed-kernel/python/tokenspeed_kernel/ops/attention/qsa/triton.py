@@ -56,8 +56,9 @@ QWEN4_EXP_QSA_RECENT_LOCATION_DTYPE = torch.int64
 LOG2E = math.log2(math.e)
 
 
-# The request and row counts vary per forward: one compiled variant serves all.
-@triton.jit(do_not_specialize=["num_requests", "num_rows"])
+# The request, row and extend counts vary per forward: one compiled variant
+# serves all.
+@triton.jit(do_not_specialize=["num_requests", "num_rows", "num_extends"])
 def _qwen4_exp_qsa_prepare_metadata_kernel(
     seq_lens,
     query_lengths,
@@ -69,8 +70,11 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
     recent_locs,
     complete_blocks,
     draft_logical_positions,
+    accepted_seq_lens,
+    accepted_write_mask,
     num_requests,
     num_rows,
+    num_extends,
     uniform_len,
     qsa_page_size,
     recent_page_size,
@@ -80,8 +84,10 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
     stride_recent_pt_b,
     stride_dlp_r,
     stride_dlp_s,
+    stride_acc_b,
     HAS_UNIFORM: tl.constexpr,
     RESET_DRAFT_TAGS: tl.constexpr,
+    ACCEPTED_WRITE_MASK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     RESET_BLOCK: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -109,6 +115,12 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
             tl.store(qsa_locs + rows, tl.zeros((BLOCK,), tl.int64), mask=mask)
             tl.store(recent_locs + rows, tl.zeros((BLOCK,), tl.int64), mask=mask)
             tl.store(complete_blocks + rows, tl.zeros((BLOCK,), tl.int32), mask=mask)
+            if ACCEPTED_WRITE_MASK:
+                tl.store(
+                    accepted_write_mask + rows,
+                    tl.zeros((BLOCK,), tl.int1),
+                    mask=mask,
+                )
         return
     if HAS_UNIFORM:
         length = tl.full((), uniform_len, tl.int64)
@@ -129,6 +141,11 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
             mask=reset_offsets < COMPRESS_RATIO,
         )
 
+    if ACCEPTED_WRITE_MASK:
+        # Extend requests write every row; a decode request writes the rows
+        # below its accepted length.
+        accepted = tl.load(accepted_seq_lens + request * stride_acc_b).to(tl.int64)
+        writes_all = request < num_extends
     base = tl.load(seq_lens + request * stride_seq_b).to(tl.int64) - length
     for offset in range(0, length, BLOCK):
         row_offsets = offset + tl.arange(0, BLOCK)
@@ -167,11 +184,14 @@ def _qwen4_exp_qsa_prepare_metadata_kernel(
             recent_pages * recent_page_size + safe_logical % recent_page_size
         )
         recent_valid = valid & (recent_pages > 0)
-        tl.store(
-            recent_locs + rows,
-            tl.where(recent_valid, recent_values, 0),
-            mask=mask,
-        )
+        recent_slots = tl.where(recent_valid, recent_values, 0)
+        tl.store(recent_locs + rows, recent_slots, mask=mask)
+        if ACCEPTED_WRITE_MASK:
+            tl.store(
+                accepted_write_mask + rows,
+                (recent_slots > 0) & (writes_all | (logical < accepted)),
+                mask=mask,
+            )
 
 
 def qwen4_exp_qsa_prepare_metadata(
@@ -187,6 +207,9 @@ def qwen4_exp_qsa_prepare_metadata(
     enable_pdl: bool,
     draft_logical_positions: torch.Tensor | None = None,
     out: tuple[torch.Tensor, ...] | None = None,
+    accepted_seq_lens: torch.Tensor | None = None,
+    num_extends: int | None = None,
+    accepted_write_mask: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -203,6 +226,12 @@ def qwen4_exp_qsa_prepare_metadata(
     token bucket) are padding: position -1, request 0, write locations 0 and
     no complete block, so the QSA writers skip them and they select no slot.
 
+    A draft's first step lays its rows out over the target's verify window
+    and writes only the accepted ones. Given the accepted lengths, the same
+    launch fills ``accepted_write_mask``: the rows with a recent-cache slot
+    that belong to an extend request or lie below their request's accepted
+    length. Padding rows are not written.
+
     Args:
         seq_lens: Sequence length per request.
         query_lengths: Per-request row counts or one uniform Python integer.
@@ -218,6 +247,12 @@ def qwen4_exp_qsa_prepare_metadata(
         out: Optional destinations for the five results, each contiguous with
             the result's dtype and ``total_tokens`` entries (a caller keeping
             them at fixed addresses, such as a captured graph's metadata).
+        accepted_seq_lens: Optional accepted length per request. Given
+            together with ``num_extends`` and ``accepted_write_mask``.
+        num_extends: Leading requests that are extends, which write every
+            row with a recent-cache slot.
+        accepted_write_mask: Bool destination with ``total_tokens`` entries
+            for the accepted rows' write mask.
 
     Returns:
         Int64 logical positions, int32 request ids, int64 compressed-cache
@@ -248,6 +283,24 @@ def qwen4_exp_qsa_prepare_metadata(
         ):
             raise ValueError("QSA metadata outputs have invalid shapes or dtypes")
         outputs = tuple(out)
+    accepted = (accepted_seq_lens, num_extends, accepted_write_mask)
+    has_accepted = accepted_seq_lens is not None
+    if any((value is None) == has_accepted for value in accepted):
+        raise ValueError(
+            "QSA accepted write mask needs the accepted lengths, the extend "
+            "count and the mask destination together"
+        )
+    if has_accepted:
+        if accepted_seq_lens.shape[0] < batch:
+            raise ValueError("QSA accepted lengths need one entry per request")
+        if (
+            accepted_write_mask.shape != (total_tokens,)
+            or accepted_write_mask.dtype != torch.bool
+            or not accepted_write_mask.is_contiguous()
+        ):
+            raise ValueError("QSA accepted write mask has invalid shape or dtype")
+        if not 0 <= num_extends <= batch:
+            raise ValueError(f"num_extends {num_extends} exceeds the batch of {batch}")
     if not total_tokens or not batch:
         return outputs
     if isinstance(query_lengths, int):
@@ -281,8 +334,11 @@ def qwen4_exp_qsa_prepare_metadata(
         recent_page_table,
         *outputs,
         draft_arg,
+        accepted_seq_lens if has_accepted else seq_lens,
+        accepted_write_mask if has_accepted else outputs[0],
         batch,
         total_tokens,
+        num_extends if has_accepted else 0,
         uniform_len,
         qsa_page_size,
         recent_page_size,
@@ -292,8 +348,10 @@ def qwen4_exp_qsa_prepare_metadata(
         recent_page_table.stride(0),
         stride_dlp_r,
         stride_dlp_s,
+        accepted_seq_lens.stride(0) if has_accepted else 0,
         HAS_UNIFORM=has_uniform,
         RESET_DRAFT_TAGS=draft_logical_positions is not None,
+        ACCEPTED_WRITE_MASK=has_accepted,
         COMPRESS_RATIO=compress_ratio,
         RESET_BLOCK=triton.next_power_of_2(compress_ratio),
         BLOCK=128,

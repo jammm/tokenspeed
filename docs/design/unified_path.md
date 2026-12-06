@@ -1221,10 +1221,14 @@ published. The drafter computes that frontier once per round (it is also
 step 1's `cache_start`) and attaches an `AcceptedPrefixPublisher` to the
 step-0 context as `ctx.draft_narrowing`; the model calls
 `publish_accepted_prefix()` right before the first kernel that reads the
-live rows (the MLA/MHA drafts at attention start; the QSA indexer after its
-verify-window layout, since that layout is derived from the decode-slot
-lengths), and a draft whose step 0 attends the whole verify window (the GLM
-DSA NextN heads) never calls it — the step loop publishes for step 1+.
+live rows (the MLA/MHA drafts at attention start; the QSA draft after its
+indexer, whose verify-window layout is derived from the decode-slot lengths),
+and a draft whose step 0 attends the whole verify window (the GLM DSA NextN
+heads) never calls it — the step loop publishes for step 1+. A verify-shaped
+kernel that needs the accepted prefix before that moment reads the handle's
+`frontier`: the QSA layout kernel takes it as an operand and emits the mask
+of the rows the draft writes (extend rows and each decode request's rows
+under its frontier), so the indexer neither publishes nor computes lengths.
 The call is idempotent (a copy of a fixed tensor into the leaves'
 buffers), so it carries no single-layer restriction. `ForwardContext`
 carries no drafter tensors: `accept_lengths` and `draft_seq_lens_buf` are

@@ -400,6 +400,7 @@ def test_qsa_state_refreshes_layout_and_commits_live_verify_rows(
             recent_page_size=64,
             compress_ratio=4,
             reset_draft_tags=None,
+            accepted_seq_lens=None,
         )
         positions = layout.logical_positions[:, None].expand(-1, 3)
         for slot, layer in enumerate((1, 3)):
@@ -654,6 +655,7 @@ def test_qsa_extend_table_bound_includes_prefix_and_mixed_decode(
         recent_page_size=64,
         compress_ratio=4,
         reset_draft_tags=None,
+        accepted_seq_lens=None,
     )
     assert layout.queries_per_request == expected_width
     assert layout.qsa_page_table is metadata.qsa_block_table
@@ -675,7 +677,6 @@ def test_qsa_draft_narrowing_preserves_layout_and_updates_the_frontier(
     monkeypatch,
 ) -> None:
     import tokenspeed.runtime.layers.attention.qsa.metadata as metadata_module
-    from tokenspeed.runtime.layers.attention.qsa.indexer import QSAIndexer
 
     root, indexer = _root_with_indexer(
         _qsa_config(max_bs=4, is_draft=True, device="cpu"),
@@ -741,19 +742,12 @@ def test_qsa_draft_narrowing_preserves_layout_and_updates_the_frontier(
         recent_page_size=64,
         compress_ratio=4,
         reset_draft_tags=None,
+        accepted_seq_lens=None,
     )
     layout = qsa_forward_layout(ctx, 7, **kwargs)
     root.advance_draft_forward_metadata(torch.tensor([8, 10], dtype=torch.int32))
     assert layout.seq_lens.tolist() == [8, 10]
     assert layout.logical_positions.tolist() == [5, 6, 7, 8, 9, 10, 11]
-    mask = QSAIndexer._draft_accepted_write_mask(
-        ctx,
-        layout.seq_lens,
-        layout.logical_positions,
-        layout.request_indices,
-        layout.recent_locs,
-    )
-    assert mask.tolist() == [True, True, True, True, True, False, False]
     assert qsa_forward_layout(ctx, 7, **kwargs) is layout
     assert len(launches) == 1
     # Eagle starts each model invocation with fresh row geometry while carrying
@@ -769,6 +763,58 @@ def test_qsa_draft_narrowing_preserves_layout_and_updates_the_frontier(
     assert next_layout.seq_lens.tolist() == [9, 11]
     root.fill_block_decode_seq_lens(2, torch.tensor([2, 9999], dtype=torch.int32))
     assert next_layout.seq_lens.tolist() == [4, 1024]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_qsa_draft_layout_masks_the_rows_past_the_accepted_frontier() -> None:
+    """A draft's first step lays out the target's verify window and writes the
+    rows under each request's accepted frontier; publishing the frontier
+    afterwards changes neither."""
+    pool = _qsa_pool(device="cuda", layer_offset=0)
+    backend, indexer = _root_with_indexer(
+        _qsa_config(max_bs=4, is_draft=True, device="cuda"), pool
+    )
+    backend.init_cuda_graph_state(4)
+    # The verify window: 4 rows per request ending at valid_cache_len + 4.
+    seq_lens = torch.tensor([8, 12], dtype=torch.int32, device="cuda")
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.tensor([1, 2], dtype=torch.int32, device="cuda"),
+        seq_lens,
+        forward_mode=ForwardMode.DECODE,
+        block_tables={
+            gid: torch.tensor([[1], [2]], dtype=torch.int32, device="cuda")
+            for gid in pool.paged_group_ids
+        },
+        num_extends=0,
+        for_graph_replay=False,
+    )
+    ctx = SimpleNamespace(
+        bs=2, num_extends=0, forward_mode=ForwardMode.DECODE, attn_backend=backend
+    )
+    # Request 0 accepted 2 of its 4 rows, request 1 all 4.
+    frontier = torch.tensor([6, 12], dtype=torch.int32, device="cuda")
+    kwargs = dict(
+        compressed_token_page_size=256,
+        recent_page_size=64,
+        compress_ratio=4,
+        reset_draft_tags=None,
+    )
+
+    layout = qsa_forward_layout(ctx, 8, **kwargs, accepted_seq_lens=frontier)
+
+    assert layout.logical_positions.tolist() == [4, 5, 6, 7, 8, 9, 10, 11]
+    assert (layout.recent_locs > 0).all()
+    expected = [True, True, False, False, True, True, True, True]
+    assert layout.accepted_write_mask.tolist() == expected
+    backend.advance_draft_forward_metadata(frontier)
+    assert layout.seq_lens.tolist() == [6, 12]
+    assert qsa_forward_layout(ctx, 8, **kwargs, accepted_seq_lens=frontier) is layout
+    assert layout.accepted_write_mask.tolist() == expected
+    # A forward that does not narrow cannot reuse a draft first step's rows.
+    with pytest.raises(RuntimeError, match="write mask"):
+        qsa_forward_layout(ctx, 8, **kwargs, accepted_seq_lens=None)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")

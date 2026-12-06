@@ -893,6 +893,7 @@ def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
         full_page_table=stacks.table(FULL_ATTENTION, 2),
         full_kernel_page_size=64,
         reset_draft_tags=None,
+        accepted_write_mask=None,
     )
 
     def prepare(*args, **kwargs):
@@ -942,6 +943,7 @@ def test_qwen4_exp_qsa_publishes_and_reuses_backend_topk(monkeypatch) -> None:
         "recent_page_size": 64,
         "compress_ratio": 4,
         "reset_draft_tags": None,
+        "accepted_seq_lens": None,
     }
 
     def fail_selection(*args, **kwargs):
@@ -998,6 +1000,7 @@ def test_qsa_forward_uses_indexer_verify_state_without_model_binding(
         qsa_page_table=torch.ones((2, 1), dtype=torch.int32),
         full_page_table=torch.ones((2, 1), dtype=torch.int32),
         full_kernel_page_size=64,
+        accepted_write_mask=None,
     )
     monkeypatch.setattr(
         qsa_indexer_module, "qsa_forward_layout", lambda *args, **kwargs: prepared
@@ -1129,6 +1132,7 @@ def test_qwen4_exp_qsa_reuses_per_forward_metadata_across_layers(monkeypatch) ->
         recent_page_size=64,
         compress_ratio=4,
         reset_draft_tags=first_tags,
+        accepted_seq_lens=None,
     )
     second = qsa_forward_layout(
         ctx,
@@ -1137,6 +1141,7 @@ def test_qwen4_exp_qsa_reuses_per_forward_metadata_across_layers(monkeypatch) ->
         recent_page_size=64,
         compress_ratio=4,
         reset_draft_tags=second_tags,
+        accepted_seq_lens=None,
     )
 
     assert second is first
@@ -2211,6 +2216,7 @@ def test_qsa_passes_logical_selection_to_kernel(query_width: int | None) -> None
         full_page_table=table,
         full_kernel_page_size=64,
         reset_draft_tags=None,
+        accepted_write_mask=None,
     )
     ctx = ForwardContext(
         attn_backend=router,

@@ -602,9 +602,9 @@ class QSAIndexerBackend(AttentionBackend):
             raise RuntimeError("QSA draft metadata must be allocated before advancing")
         bs = seq_lens.shape[0]
         self._seq_lens[:bs].copy_(seq_lens)
-        # Step zero computes logical positions before publishing its accepted
-        # frontier. Its layout retains this tensor so the subsequent write mask
-        # sees the frontier without recomputing the original verify window.
+        # Step zero lays out the target's verify window before the accepted
+        # frontier is published. A forward on metadata of its own keeps that
+        # tensor, so the following steps read the frontier from it.
         active = self._active_metadata
         if active is not None and active is not self.forward_decode_metadata:
             active.seq_lens[:bs].copy_(seq_lens)

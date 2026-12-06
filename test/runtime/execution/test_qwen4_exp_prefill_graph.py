@@ -255,6 +255,7 @@ def test_qsa_break_replays_live_rows_positions_and_cache_writes(monkeypatch) -> 
                 qsa_page_table=pool.compressed,
                 full_page_table=pool.compressed,
                 full_kernel_page_size=64,
+                accepted_write_mask=None,
             ),
         )
 

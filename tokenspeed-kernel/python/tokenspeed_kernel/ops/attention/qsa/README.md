@@ -14,6 +14,10 @@ rows as padding (position -1, request 0, write slots 0, no complete block).
 With `out=` it fills caller-owned buffers, so a prefill graph can keep the
 rows of a token bucket at fixed addresses and refresh them before each replay.
 The writers skip padding rows, they select no block and attend to no slot.
+Given `accepted_seq_lens`, `num_extends` and an `accepted_write_mask`
+destination (all three or none), the same launch marks the rows a draft's
+first step writes: rows with a recent-cache slot that belong to one of the
+first `num_extends` requests or lie under their request's accepted length.
 
 `qsa_prefill_capturable` says whether the kernels selected for QSA prefill
 (block scores and selection on both paths, and the sparse attention) size

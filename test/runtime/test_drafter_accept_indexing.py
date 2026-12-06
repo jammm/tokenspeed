@@ -541,20 +541,38 @@ class TestDrafterAcceptIndexing:
             base_out_hidden_states=torch.empty(0),
         )
 
+        drafter.input_buffers = SimpleNamespace(
+            seq_lens_buf=torch.tensor([14, 24, 34], dtype=torch.int32),
+            req_pool_indices_buf=torch.tensor([2, 0, 1], dtype=torch.int64),
+        )
+        drafter.runtime_states = SimpleNamespace(
+            valid_cache_lengths=torch.tensor([20, 30, 10, 0], dtype=torch.int32)
+        )
+
+        accepted = drafter._accepted_round(3, draft_input)
         input_ids, gather_ids = drafter._get_first_step_input(
             draft_input,
             bs=3,
             input_num_tokens=12,
+            decode_gather_ids=accepted.decode_gather_ids,
         )
 
         assert (input_ids) is (output_tokens)
         assert (gather_ids.tolist()) == ([0, 5, 11])
+        # Every column of the next window is the last accepted output.
+        assert accepted.next_tokens.tolist() == [[0] * 4, [5] * 4, [11] * 4]
+        assert accepted.frontier.tolist() == [11, 22, 34]
 
     def test_eagle_mixed_first_step_keeps_decode_gather_ids_in_range(self):
         drafter = _make_eagle(spec_num_tokens=4)
         drafter.input_buffers = SimpleNamespace(
             shifted_prefill_ids_buf=torch.arange(10, dtype=torch.int32),
             input_lengths_buf=torch.tensor([2, 4, 4], dtype=torch.int32),
+            seq_lens_buf=torch.tensor([7, 24, 34], dtype=torch.int32),
+            req_pool_indices_buf=torch.tensor([2, 0, 1], dtype=torch.int64),
+        )
+        drafter.runtime_states = SimpleNamespace(
+            valid_cache_lengths=torch.tensor([20, 30, 5, 0], dtype=torch.int32)
         )
         output_tokens = torch.arange(9, dtype=torch.int32) + 100
         draft_input = EagleDraftInput(
@@ -566,13 +584,19 @@ class TestDrafterAcceptIndexing:
             base_out_hidden_states=torch.empty(0),
         )
 
+        accepted = drafter._accepted_round(3, draft_input)
         input_ids, gather_ids = drafter._get_first_step_input(
             draft_input,
             bs=3,
             input_num_tokens=10,
+            decode_gather_ids=accepted.decode_gather_ids,
         )
 
         assert (gather_ids.tolist()) == ([1, 3, 9])
+        # The prompt request continues from its sampled token and its own
+        # length; the decode requests from their last accepted rows.
+        assert accepted.next_tokens.tolist() == [[100] * 4, [102] * 4, [108] * 4]
+        assert accepted.frontier.tolist() == [7, 22, 34]
         assert (input_ids[2:].tolist()) == (output_tokens[1:].tolist())
 
     def test_extend_depth_shifted_ids_shifts_within_each_request(self):

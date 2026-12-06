@@ -722,6 +722,7 @@ class _Forward:
             full_page_table=table,
             full_kernel_page_size=PAGE,
             reset_draft_tags=None,
+            accepted_write_mask=None,
         )
         self.selection = QSASelection(
             self.topk, torch.full((self.rows, 512), -1, dtype=torch.int32), 4

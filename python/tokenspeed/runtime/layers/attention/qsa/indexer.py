@@ -201,27 +201,6 @@ class QSAIndexer(nn.Module):
         """Start a draft round: no staged key of an earlier round matches."""
         self.draft_scratch(bs, key_dtype, device)[2].fill_(_DRAFT_INVALID_POSITION)
 
-    @staticmethod
-    def _draft_accepted_write_mask(
-        ctx: ForwardContext,
-        accepted_seq_lens: torch.Tensor,
-        logical_positions: torch.Tensor,
-        request_indices: torch.Tensor,
-        recent_locs: torch.Tensor,
-    ) -> torch.Tensor:
-        """Select extend rows and the accepted prefix of draft verify rows:
-        the rows whose logical position lies under the published accepted
-        frontier (``valid_cache_len + accept_len``)."""
-
-        frontier = (
-            accepted_seq_lens[: ctx.bs]
-            .to(logical_positions.dtype)
-            .index_select(0, request_indices)
-        )
-        return (recent_locs > 0) & (
-            (request_indices < ctx.num_extends) | (logical_positions < frontier)
-        )
-
     def _write_and_compress(
         self,
         token_k: torch.Tensor,
@@ -378,6 +357,8 @@ class QSAIndexer(nn.Module):
             recent_page_size=self.recent_page_size,
             compress_ratio=self.compress_ratio,
             reset_draft_tags=None if scratch is None else scratch[2],
+            # A split round is a pure extend: every row is accepted.
+            accepted_seq_lens=None,
         )
         return (
             layout.logical_positions,
@@ -530,24 +511,18 @@ class QSAIndexer(nn.Module):
             reset_draft_tags=(
                 draft_scratch[2] if is_draft_first_step and draft_scratch else None
             ),
+            # The layout spans the target's verify window; the draft writes
+            # the rows under its accepted frontier.
+            accepted_seq_lens=(
+                ctx.draft_narrowing.frontier if is_draft_first_step else None
+            ),
         )
         logical = layout.logical_positions
         requests = layout.request_indices
         qsa_locs = layout.qsa_locs
         recent_locs = layout.recent_locs
         complete_blocks = layout.complete_blocks
-        write_mask = None
-        if is_draft_first_step:
-            # Layout uses the target's verify window. The draft then publishes
-            # its accepted frontier for the write mask and the live attention.
-            ctx.draft_narrowing.publish_accepted_prefix()
-            write_mask = self._draft_accepted_write_mask(
-                ctx,
-                layout.seq_lens,
-                logical,
-                requests,
-                recent_locs,
-            )
+        write_mask = layout.accepted_write_mask
         shared_topk = None
         if self.share_topk_for_mtp_iteration:
             shared_topk = ctx.attn_backend.sparse_topk.decode
