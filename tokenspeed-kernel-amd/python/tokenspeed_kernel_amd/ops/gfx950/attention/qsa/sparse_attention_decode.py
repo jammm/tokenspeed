@@ -37,15 +37,16 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention import (
+    _attend_tile,
     _check_output_gate,
     _gather_rows,
     _launch_merge,
     _scalar_descale,
     _sigmoid_gated,
+    _store_tile,
     _tile_layouts,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.sparse_attention_prefill import (
-    _attend,
     _word_load_layout,
 )
 
@@ -473,7 +474,9 @@ def gluon_qsa_sparse_attention_decode_gfx950(
 
     k_n: gl.constexpr = gl.SliceLayout(1, k_word_load)
     v_n: gl.constexpr = gl.SliceLayout(1, v_word_load)
-    # Gathers run one tile ahead of the compute.
+    # Gathers run one tile ahead of the compute: each iteration stores its
+    # tile to LDS, issues the next tile's gathers into the registers that
+    # frees, and computes from LDS while they are in flight.
     k_slots, k_unused = _tile_slots(
         union_slot_smem,
         union_mask_smem,
@@ -504,13 +507,14 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     # requests share no slots, so no cache row is read twice (1.37-1.5x
     # faster than cached gathers at 90k-token contexts on MI350X).
     GATHER_NT: gl.constexpr = True
-    k_cur = _gather_rows(
+    k_tile = _gather_rows(
         k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
     )
-    v_cur = _gather_rows(
+    v_tile = _gather_rows(
         v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
     )
     for tile in range(first, last):
+        _store_tile(k_tile, v_tile, k_word_smem, v_word_smem)
         nxt = gl.where(tile + 1 < last, tile + 1, num_tiles)
         k_slots, k_unused = _tile_slots(
             union_slot_smem,
@@ -538,10 +542,10 @@ def gluon_qsa_sparse_attention_decode_gfx950(
             BLOCKS_PER_TILE,
             BLOCK_SIZE,
         )
-        k_nxt = _gather_rows(
+        k_tile = _gather_rows(
             k_words, k_slots, k_head, k_row_words, k_word_load, K_WORDS, GATHER_NT
         )
-        v_nxt = _gather_rows(
+        v_tile = _gather_rows(
             v_words, v_slots, v_head, v_row_words, v_word_load, V_WORDS, GATHER_NT
         )
         s_unused, tile_masks = _tile_slots(
@@ -557,19 +561,16 @@ def gluon_qsa_sparse_attention_decode_gfx950(
             BLOCKS_PER_TILE,
             BLOCK_SIZE,
         )
-        m_i, l_i, acc = _attend(
+        # A head attends the slots its row selected.
+        valid = ((tile_masks[None, :] >> row_bits[:, None]) & 1) != 0
+        m_i, l_i, acc = _attend_tile(
             q_op,
-            k_cur,
-            v_cur,
-            row_bits,
-            tile_masks,
+            valid,
             m_i,
             l_i,
             acc,
             qk_scale,
-            k_word_smem,
             k_smem,
-            v_word_smem,
             v_smem,
             qk_mma,
             k_layout,
@@ -580,8 +581,6 @@ def gluon_qsa_sparse_attention_decode_gfx950(
             BLOCK_N,
             IS_FP8,
         )
-        k_cur = k_nxt
-        v_cur = v_nxt
 
     l_i = gl.convert_layout(l_i, gl.SliceLayout(1, pv_mma))
     m_i = gl.convert_layout(m_i, gl.SliceLayout(1, pv_mma))

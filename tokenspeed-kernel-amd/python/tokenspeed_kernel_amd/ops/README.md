@@ -2454,8 +2454,14 @@ power-of-two head of the row and its short tail each get a list), so invalid
 columns, such as the unselected middle of a short context, cost neither
 gathers nor MFMAs. Each 16-slot tile's K and V rows are gathered as 32-bit
 words, 16 bytes a lane with consecutive lanes on one cache row, so every load
-instruction reads whole 128-byte lines; the next tile's gathers are issued
-before the current one is consumed. Launches whose requests have at most 16
+instruction reads whole 128-byte lines. Gathers run one tile ahead: an
+iteration first stores its tile (both K and V) to LDS, then issues the next
+tile's gathers into the registers that frees, then computes from LDS. With
+the store after the next gathers the two tiles are live together, the loop
+ends with a copy of the tile in flight, and that copy waits for the gathers:
+they then have 60-75% of an iteration to arrive instead of all of it
+(decode-rows kernel below: -1 to -6.5 us of a 32-90 us launch chain at 32-64
+requests, the same bits). Launches whose requests have at most 16
 rows gather non-temporally (`.cg`, bypassing the vector L1): no CU reuses a
 gathered row, and with L1 tag handling in the path gathers from distinct
 requests ran at 2.5 TB/s; without it they run 1.8 times faster. The rows of
@@ -2734,11 +2740,12 @@ increasing order.
    a split of the union's tiles: the 32 query heads of the 4 rows fill the
    MFMA M rows, 16 per wave. It copies its share of the union lists into LDS,
    then walks tiles of 8 union blocks (16 for FP8, the same bytes) gathered
-   one tile ahead with `.cg`, through LDS into the MFMA operands (the prefill
-   kernel's tile code), masking each head's scores to the blocks its row
-   selected. The rows' 12 tail slots form one last private tile. The two KV
-   heads of a split are neighbouring programs (their gathers read the two
-   halves of the same cache rows together).
+   one tile ahead with `.cg`, through LDS into the MFMA operands (the per-row
+   kernel's tile code: store the tile, issue the next gathers, compute),
+   masking each head's scores to the blocks its row selected. The rows' 12
+   tail slots form one last private tile. The two KV heads of a split are
+   neighbouring programs (their gathers read the two halves of the same
+   cache rows together).
 3. Splits. Batches below 512 (request, KV head) programs split the union's
    tiles over up to 32 workgroups and merge their FP32 partials with
    `gluon_qsa_sparse_attention_merge_gfx950`, as the per-row kernel does.
@@ -2749,7 +2756,14 @@ increasing order.
 Tried and kept out: tiles of 4 blocks (more loop overhead, 112 vs 104 us at
 64 requests); split targets of 256, 384, 768 and 1024 workgroups (no gain or
 slower); Q read from LDS per tile to cut VGPRs (276 to 264, still one wave per
-SIMD); `waves_per_eu=2` (spills: 1.4x slower).
+SIMD); `waves_per_eu=2` (spills: 1.4x slower); gathers two tiles ahead (the
+same bits, 2.5-5 us slower at 32-64 requests: the launch is not short of
+loads in flight); V gathers reusing the K tile's slot ids (no change).
+
+The launch is not gather-bound at 32-64 FP8 requests: with no gather inside
+the tile loop it takes 81-86% of its time (the tile's LDS round trip, FP8
+conversion, MFMAs and softmax at four waves a CU), and with the gathers but
+no compute 52-78%; the two overlap only in part.
 
 #### Measured (MI350X)
 

@@ -325,19 +325,25 @@ def _load_tile(
 
 
 @gluon.jit
+def _store_tile(k_tile, v_tile, k_word_smem, v_word_smem):
+    # A gathered tile goes to LDS as soon as it is consumed, before the next
+    # tile's gathers are issued: the gathered registers are then free for
+    # those loads, so no copy of the tile in flight (and no wait for it)
+    # sits at the end of the iteration, and the gathers stay in flight for
+    # the whole tile compute.
+    k_word_smem.store(k_tile)
+    v_word_smem.store(v_tile)
+
+
+@gluon.jit
 def _attend_tile(
     q_op,
-    k_tile,
-    v_tile,
-    s_valid,
-    kind,
+    valid,
     m_i,
     l_i,
     acc,
     qk_scale,
-    k_word_smem,
     k_smem,
-    v_word_smem,
     v_smem,
     qk_mma: gl.constexpr,
     k_layout: gl.constexpr,
@@ -347,22 +353,16 @@ def _attend_tile(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     IS_FP8: gl.constexpr,
-    PAIR: gl.constexpr,
-    ROW_HEADS: gl.constexpr,
 ):
+    # One online-softmax step over the tile ``_store_tile`` left in LDS;
+    # ``valid`` [BLOCK_M, BLOCK_N] marks the slots each query head attends.
     # The slot-major K rows reach the MFMA B-operand layout (head_dim
     # contiguous per lane) through LDS.
-    k_word_smem.store(k_tile)
     keys = k_smem.permute([1, 0]).load(k_layout)
     if IS_FP8:
         keys = keys.to(q_op.dtype)
     scores = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, qk_mma)
     scores = cdna4.mfma(q_op, keys, scores)
-    valid = s_valid[None, :]
-    if PAIR:
-        # A row pair's tile of one row's slots masks the other row's heads.
-        m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, qk_mma))
-        valid = valid & ((kind == 0) | (m // ROW_HEADS == kind - 1))[:, None]
     scores = gl.where(valid, scores * qk_scale, float("-inf"))
     m_new = gl.maximum(m_i, gl.max(scores, axis=1))
     # Heads without a valid slot so far keep m = -inf; avoid -inf - -inf.
@@ -372,8 +372,7 @@ def _attend_tile(
     l_i = l_i * alpha + gl.sum(p, axis=1)
     acc = acc * gl.convert_layout(alpha, gl.SliceLayout(1, pv_mma))[:, None]
     p_op = gl.convert_layout(p.to(q_op.dtype), p_layout)
-    # Transpose V through LDS: vector stores, then transposed reads.
-    v_word_smem.store(v_tile)
+    # V was transposed through LDS: vector stores, then transposed reads.
     v_op = v_smem.load(v_layout)
     if IS_FP8:
         v_op = v_op.to(q_op.dtype)
@@ -601,8 +600,9 @@ def gluon_qsa_sparse_attention_gfx950(
     acc = gl.zeros([BLOCK_M, VALUE_DIM], gl.float32, pv_mma)
     qk_scale = scale_log2 * k_scale
 
-    # Gathers run one tile ahead. Loads complete in order, so the wait for
-    # tile i leaves tile i + 1 in flight.
+    # Gathers run one tile ahead: each iteration stores its tile to LDS,
+    # issues the next tile's gathers into the registers that frees, and
+    # computes from LDS while they are in flight.
     start, end, kind, head_base, tail_base, num_head_valid = _tile_source(
         first,
         shared_tiles,
@@ -618,7 +618,7 @@ def gluon_qsa_sparse_attention_gfx950(
         WIDTH_HEAD,
         WIDTH_TAIL,
     )
-    k_cur, v_cur, s_cur = _load_tile(
+    k_tile, v_tile, s_cur = _load_tile(
         slots_smem,
         tail_smem,
         start,
@@ -644,6 +644,7 @@ def gluon_qsa_sparse_attention_gfx950(
         GATHER_NT,
     )
     for i in range(first, last):
+        _store_tile(k_tile, v_tile, k_word_smem, v_word_smem)
         start, end, kind_nxt, head_base, tail_base, num_head_valid = _tile_source(
             i + 1,
             shared_tiles,
@@ -659,7 +660,7 @@ def gluon_qsa_sparse_attention_gfx950(
             WIDTH_HEAD,
             WIDTH_TAIL,
         )
-        k_nxt, v_nxt, s_nxt = _load_tile(
+        k_tile, v_tile, s_nxt = _load_tile(
             slots_smem,
             tail_smem,
             start,
@@ -684,19 +685,20 @@ def gluon_qsa_sparse_attention_gfx950(
             WIDTH_TAIL,
             GATHER_NT,
         )
+        valid = s_cur[None, :]
+        if PAIR:
+            # A row pair's tile of one row's slots masks the other row's
+            # heads.
+            m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, qk_mma))
+            valid = valid & ((kind == 0) | (m // ROW_HEADS == kind - 1))[:, None]
         m_i, l_i, acc = _attend_tile(
             q_op,
-            k_cur,
-            v_cur,
-            s_cur,
-            kind,
+            valid,
             m_i,
             l_i,
             acc,
             qk_scale,
-            k_word_smem,
             k_smem,
-            v_word_smem,
             v_smem,
             qk_mma,
             k_layout,
@@ -706,11 +708,7 @@ def gluon_qsa_sparse_attention_gfx950(
             BLOCK_M,
             BLOCK_N,
             IS_FP8,
-            PAIR,
-            ROW_HEADS,
         )
-        k_cur = k_nxt
-        v_cur = v_nxt
         s_cur = s_nxt
         kind = kind_nxt
 
