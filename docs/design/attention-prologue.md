@@ -433,8 +433,11 @@ native, FP8, MXFP8, or FP4 cache; every step but the write is optional.
 
 The tiled Triton kernel beats the CUDA `embedding.rope` with its fused K/V
 store at every size measured (1 to 8192 tokens, 64 to 512 wide heads), so no
-CUDA GQA solution remains. Without a norm the two solutions agree byte for byte
-on a native cache, since both round once.
+CUDA GQA solution remains. On gfx950, a batch of up to 256 tokens whose norm
+is not rounded before RoPE launches each wave of a tile as its own program:
+the same bytes, without the exchanges between a tile's waves. Without a norm
+the two solutions agree byte for byte on a native cache, since both round
+once.
 
 `("attention", "mla_prologue")`: RoPE of the query and latent key parts,
 FP8 quantization of the query for an FP8 cache, and the latent write into a
