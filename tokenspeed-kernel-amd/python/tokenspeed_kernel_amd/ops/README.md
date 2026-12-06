@@ -2738,8 +2738,11 @@ increasing order.
 2. Attention (`gluon_qsa_sparse_attention_decode_gfx950`). A workgroup of
    `query_rows * 8 / 16` waves (2 for 4 rows) owns one request, one KV head and
    a split of the union's tiles: the 32 query heads of the 4 rows fill the
-   MFMA M rows, 16 per wave. It copies its share of the union lists into LDS,
-   then walks tiles of 8 union blocks (16 for FP8, the same bytes) gathered
+   MFMA M rows, 16 per wave. It issues the load of the rows' tail slots with
+   the union count's (neither depends on the other; behind the union copy
+   the tail slots cost one more memory round trip before the first gather),
+   copies its share of the union lists into LDS, then walks tiles of 8 union
+   blocks (16 for FP8, the same bytes) gathered
    one tile ahead with `.cg`, through LDS into the MFMA operands (the per-row
    kernel's tile code: store the tile, issue the next gathers, compute),
    masking each head's scores to the blocks its row selected. The rows' 12

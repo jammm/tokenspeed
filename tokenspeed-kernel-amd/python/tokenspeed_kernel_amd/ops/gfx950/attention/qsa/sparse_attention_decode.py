@@ -375,6 +375,28 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     group = work // (num_splits * NUM_KV_HEADS)
     row_first = group * QUERY_ROWS
 
+    # The rows' tail slots (their in-progress groups) are private: one tile.
+    # Their load is issued first, with the union count's: it depends on
+    # neither the count nor the union copy, so it does not wait behind them.
+    t_layout: gl.constexpr = gl.BlockedLayout(
+        [BLOCK_N // (64 * num_warps)] if BLOCK_N >= 64 * num_warps else [1],
+        [64],
+        [num_warps],
+        [0],
+    )
+    t = gl.arange(0, BLOCK_N, layout=t_layout)
+    t_row_local = t // TAIL
+    t_ok = (t < QUERY_ROWS * TAIL) & (row_first + t_row_local < num_rows)
+    t_slot = gl.load(
+        selected_slots
+        + row_first.to(gl.int64) * stride_s_n
+        + t_row_local * stride_s_n
+        + NUM_BLOCKS * BLOCK_SIZE
+        + t % TAIL,
+        mask=t_ok,
+        other=0,
+    )
+
     # The split's share of the tiles: union tiles, then the tail tile.
     num_union = gl.load(union_counts + group)
     union_tiles = gl.cdiv(num_union, BLOCKS_PER_TILE)
@@ -411,27 +433,9 @@ def gluon_qsa_sparse_attention_decode_gfx950(
     last = last - first
     first = 0
 
-    # The rows' tail slots (their in-progress groups) are private: one tile.
+    # The tail tile, from the slots loaded before the union copy.
     tail_slot_smem = gl.allocate_shared_memory(gl.int32, [BLOCK_N], flat_layout)
     tail_mask_smem = gl.allocate_shared_memory(gl.int32, [BLOCK_N], flat_layout)
-    t_layout: gl.constexpr = gl.BlockedLayout(
-        [BLOCK_N // (64 * num_warps)] if BLOCK_N >= 64 * num_warps else [1],
-        [64],
-        [num_warps],
-        [0],
-    )
-    t = gl.arange(0, BLOCK_N, layout=t_layout)
-    t_row_local = t // TAIL
-    t_ok = (t < QUERY_ROWS * TAIL) & (row_first + t_row_local < num_rows)
-    t_slot = gl.load(
-        selected_slots
-        + row_first.to(gl.int64) * stride_s_n
-        + t_row_local * stride_s_n
-        + NUM_BLOCKS * BLOCK_SIZE
-        + t % TAIL,
-        mask=t_ok,
-        other=0,
-    )
     t_live = t_slot > 0
     tail_slot_smem.store(gl.where(t_live, t_slot, 1))
     tail_mask_smem.store(gl.where(t_live, 1 << t_row_local, 0))
