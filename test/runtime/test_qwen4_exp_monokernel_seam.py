@@ -123,8 +123,10 @@ def _decode_ctx(bs: int, rows: int, narrowing) -> ForwardContext:
 def test_draft_steps_take_the_kernels() -> None:
     """Every draft step of up to 8 rows takes the kernels: the first step
     (the requests' verified rows, chains; a prefix launch, then the live
-    rows' decode launch) and the one-row steps after it. The draft backend
-    has no recurrent state, and the rule never asks for it."""
+    rows' decode launch) and the one-row steps after it. The first step's
+    prefix launch takes up to 16 verified rows (4 requests of 4, or 3 in the
+    decode graph of 4). The draft backend has no recurrent state, and the
+    rule never asks for it."""
     backend = _DraftBackend()
     first = AcceptedPrefixPublisher(backend, torch.tensor([7]))
     assert forward_chain(4, _decode_ctx(1, 4, first)) == 4
@@ -133,7 +135,15 @@ def test_draft_steps_take_the_kernels() -> None:
     two = AcceptedPrefixPublisher(backend, torch.tensor([7, 9]))
     assert forward_chain(4, _decode_ctx(2, 4, two)) == 2
     assert forward_chain(8, _decode_ctx(2, 8, two)) == 4
-    assert forward_chain(12, _decode_ctx(3, 12, two)) is None
+    four = AcceptedPrefixPublisher(backend, torch.tensor([7, 9, 4, 8]))
+    assert forward_chain(12, _decode_ctx(3, 12, four)) == 4
+    assert forward_chain(16, _decode_ctx(4, 16, four)) == 4
+    assert forward_chain(16, _decode_ctx(8, 16, four)) == 2
+    # Past the prefix launch's rows, and a step of that many rows that is
+    # not a draft's first.
+    assert forward_chain(20, _decode_ctx(5, 20, four)) is None
+    assert forward_chain(32, _decode_ctx(8, 32, four)) is None
+    assert forward_chain(16, _decode_ctx(16, 16, None)) is None
     assert forward_chain(8, _decode_ctx(8, 8, None)) == 1
     assert forward_chain(9, _decode_ctx(9, 9, None)) is None
 

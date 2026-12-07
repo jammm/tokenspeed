@@ -240,6 +240,13 @@ the cache writes, tagged with a layer slot of its own) runs every row; the
 regular path's narrowing gathers the sampled rows; an ordinary decode
 launch runs them and reads the other rows from the caches, which the
 kernel boundary makes visible. The sampled rows are runtime values.
+A prefix plan holds only the stages up to the cache writes and their
+regions, so its row limit is its own: it may serve more rows than the
+layer's whole plan, in the scratch of the layer's launches (the model's
+kernel README gives both limits). The step launches when its verified rows
+fit the prefix plan and its sampled rows the layer's plan. A row of a
+padded request lies before the request's first token: it writes no
+request's cache entry.
 
 A request's operands are passed once a request, not once a row: its
 lengths, page tables, and state pages. A bundle's per-row view points at the

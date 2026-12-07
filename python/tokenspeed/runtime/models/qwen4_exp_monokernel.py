@@ -65,6 +65,9 @@ runs as two launches. A prefix launch over the verified rows as chains writes
 every row's K / V and the accepted rows' index keys. As TokenSpeed's draft
 narrowing, each request's live row (the last accepted token's) then runs as
 an ordinary one-row decode launch, which reads the other rows from the caches.
+The prefix launch runs only the stages up to the cache writes, so it serves
+``PREFIX_MAX_ROWS`` verified rows: the first step of 4 requests of 4 rows
+takes the kernels, where their target verify keeps the regular path.
 """
 
 from __future__ import annotations
@@ -108,6 +111,10 @@ logger = logging.getLogger(__name__)
 # are the requests, or a speculative verify's requests times their tokens.
 # Larger batches keep the regular path.
 MAX_ROWS = 8
+# The verified rows of a draft's first step that take the monokernels: its
+# prefix launch runs only the stages up to the cache writes, which serve
+# more rows than a whole layer's launch (the kernels' ``PREFIX_MAX_ROWS``).
+PREFIX_MAX_ROWS = 16
 
 
 class Qwen4ExpMonokernelState(MonokernelState):
@@ -357,19 +364,20 @@ def forward_chain(rows: int, ctx: ForwardContext) -> int | None:
     Gated DeltaNet layers and ReplaySSM, whose payload the kernels fill; a
     view without them keeps the regular path) or the draft's first step,
     which catches up on the verified rows (a prefix launch over them, then
-    the requests' live rows as a decode launch).
+    the requests' live rows as a decode launch). The first step's verified
+    rows are the prefix launch's: at most ``PREFIX_MAX_ROWS``, of at most
+    ``MAX_ROWS`` requests.
     """
-    if not (
-        ctx.forward_mode.is_decode()
-        and 1 <= ctx.bs
-        and rows <= MAX_ROWS
-        and rows % ctx.bs == 0
-    ):
+    if not (ctx.forward_mode.is_decode() and 1 <= ctx.bs and rows % ctx.bs == 0):
         return None
     chain = rows // ctx.bs
+    if chain > 1 and ctx.draft_narrowing is not None:
+        # The verified rows take the prefix launch, the requests' live rows
+        # the decode launch.
+        return chain if rows <= PREFIX_MAX_ROWS and ctx.bs <= MAX_ROWS else None
+    if rows > MAX_ROWS:
+        return None
     if chain == 1:
-        return chain
-    if ctx.draft_narrowing is not None:
         return chain
     backend = ctx.attn_backend
     if not backend.has_linear_attn:
