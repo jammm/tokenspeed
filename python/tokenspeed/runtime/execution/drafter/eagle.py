@@ -216,6 +216,8 @@ class Eagle(HiddenStateDrafter):
     """
 
     supports_request_token_history = True
+    # ``prepare_draft_round`` floors the accepted lengths as it reads them.
+    floors_accept_lengths = True
 
     def __init__(
         self,
@@ -445,8 +447,11 @@ class Eagle(HiddenStateDrafter):
                 input_ids[num_prefill_tokens:].copy_(
                     draft_input.base_model_output[num_extends:]
                 )
-                unpadded_input_lengths[num_extends:].copy_(
-                    draft_input.accept_lengths[num_extends:]
+                # A stopped request (accepted length 0) keeps one row.
+                torch.clamp(
+                    draft_input.accept_lengths[num_extends:],
+                    min=1,
+                    out=unpadded_input_lengths[num_extends:],
                 )
 
             last_indices = unpadded_input_lengths[:num_extends].cumsum(0) - 1
