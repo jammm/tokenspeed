@@ -226,6 +226,39 @@ def test_shorter_chunk_clears_previous_token_tail(buffers):
     assert ib.input_ids_buf[total:].tolist() == [1] * (ib.max_num_tokens - total)
 
 
+def test_every_padding_tail_is_reset_past_the_live_rows(buffers):
+    """A graph replays at a padded size and reads the padded rows, so a step
+    leaves each buffer's padding value past its live tokens and requests,
+    whatever a larger step wrote there before."""
+    ib, runtime = buffers
+    scheduler = _scheduler(token_budget=8, mixed=False)
+    _submit(scheduler, "a", list(range(300, 312)))
+    op = scheduler.next_execution_plan().forward[0]
+    tails = (
+        ib.input_ids_buf,
+        ib.positions_buf,
+        ib.mrope_positions_buf,
+        ib.input_lengths_buf,
+        ib.req_pool_indices_buf,
+        ib.state_write_req_pool_indices_buf,
+        ib.seq_lens_buf,
+    )
+    for buffer in tails:
+        buffer.fill_(-99)
+
+    total = _fill(ib, runtime, op)
+
+    assert total == 8 and len(op.request_ids) == 1
+    assert ib.input_ids_buf[total:].tolist() == [1] * (MAX_TOKENS - total)
+    assert ib.positions_buf[total:].tolist() == [0] * (MAX_TOKENS - total)
+    assert not ib.mrope_positions_buf[:, total:].any()
+    assert ib.input_lengths_buf[1:].tolist() == [0] * (MAX_TOKENS - 1)
+    assert ib.req_pool_indices_buf[1:].tolist() == [0] * (MAX_BS - 1)
+    assert ib.state_write_req_pool_indices_buf[1:].tolist() == [PAD_POOL] * (MAX_BS - 1)
+    assert ib.seq_lens_buf[1:].tolist() == [1] * (MAX_BS - 1)
+    assert ib.input_ids_buf[:total].tolist() == list(range(300, 308))
+
+
 def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     """A graph replays padded rows too; their state writes land on the sink
     row, whatever a previous, larger batch left in the buffer."""

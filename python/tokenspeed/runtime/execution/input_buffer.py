@@ -25,7 +25,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from tokenspeed_kernel.ops.metadata import PrepTape, Reg, gather_decode_input_ids
+from tokenspeed_kernel.ops.metadata import (
+    PaddingTails,
+    TailLength,
+    gather_decode_input_ids,
+)
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
@@ -142,7 +146,7 @@ class InputBuffers:
         # Host-only: tokens of each extend row's chunk before its in-forward
         # State checkpoint, 0 for none.
         self.extend_state_checkpoint_lens_cpu = torch.zeros(max_bs, dtype=torch.int32)
-        self._pad_tape = self._record_pad_tape()
+        self._padding_tails = self._record_padding_tails()
 
     def prepare_request_token_history_inputs(
         self,
@@ -345,32 +349,23 @@ class InputBuffers:
         )
         self._ngram_active_tokens = total_tokens
 
-    def _record_pad_tape(self) -> "PrepTape | None":
-        """One launch for the whole padding-tail scrub.
-
-        The fills below are independent and touch persistent buffers, so a
-        tape records them once and replays them as a single kernel instead of
-        one launch each on every step's critical path. Non-CUDA callers keep
-        the torch spelling.
-        """
-        if torch.device(self.device).type != "cuda":
-            return None
-        tape = PrepTape(self.device)
-        tape.filltail(self.input_ids_buf, Reg.TOKENS, self.max_num_tokens, 1)
-        tape.filltail(self.positions_buf, Reg.TOKENS, self.max_num_tokens, 0)
+    def _record_padding_tails(self) -> PaddingTails:
+        """The buffers whose padding tails every step resets, in one launch."""
+        tails = PaddingTails(self.device)
+        tails.add(self.input_ids_buf, TailLength.TOKENS, 1)
+        tails.add(self.positions_buf, TailLength.TOKENS, 0)
         for row in self.mrope_positions_buf:
-            tape.filltail(row, Reg.TOKENS, self.max_num_tokens, 0)
-        tape.filltail(self.input_lengths_buf, Reg.BS, self.max_num_tokens, 0)
-        tape.filltail(self.req_pool_indices_buf, Reg.BS, self.max_bs, 0)
-        tape.filltail(
+            tails.add(row, TailLength.TOKENS, 0)
+        tails.add(self.input_lengths_buf, TailLength.REQUESTS, 0)
+        tails.add(self.req_pool_indices_buf, TailLength.REQUESTS, 0)
+        tails.add(
             self.state_write_req_pool_indices_buf,
-            Reg.BS,
-            self.max_bs,
+            TailLength.REQUESTS,
             self.state_write_padding_pool_index,
         )
-        tape.filltail(self.seq_lens_buf, Reg.BS, self.max_bs, 1)
-        tape.finalize()
-        return tape
+        tails.add(self.seq_lens_buf, TailLength.REQUESTS, 1)
+        tails.finalize()
+        return tails
 
     def _bulk_pinned(self, *specs):
         """One pinned allocation for this step, sliced per (numel, dtype).
@@ -628,20 +623,7 @@ class InputBuffers:
         # iter has overwritten the tail, so scrub it back here (cheap
         # tail-only fills; the active prefix was written above). The
         # execution-slot tail needs none: _stage_row_slots uploads it.
-        if self._pad_tape is not None:
-            self._pad_tape.run({Reg.TOKENS: total_tokens, Reg.BS: batch_size})
-        else:
-            if total_tokens < self.max_num_tokens:
-                self.input_ids_buf[total_tokens:].fill_(1)
-                self.positions_buf[total_tokens:].fill_(0)
-                self.mrope_positions_buf[:, total_tokens:].zero_()
-            if batch_size < self.max_bs:
-                self.req_pool_indices_buf[batch_size:].fill_(0)
-                self.state_write_req_pool_indices_buf[batch_size:].fill_(
-                    self.state_write_padding_pool_index
-                )
-                self.seq_lens_buf[batch_size:].fill_(1)
-            self.input_lengths_buf[batch_size:].zero_()
+        self._padding_tails.fill(total_tokens, batch_size)
         return decode_input_ids
 
     @nvtx_range("input_prep_load", color="cyan")
