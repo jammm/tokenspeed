@@ -34,6 +34,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 from safetensors.torch import save_file
+from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
+    qwen4_exp_mtp_fuse_inputs,
+    select_qwen4_exp_mtp_fuse_inputs_kernel,
+)
+from tokenspeed_kernel.ops.model.qwen4_exp.monokernel.triton import (
+    MTP_FUSE_INPUTS_MAX_ROWS,
+)
 from tokenspeed_kernel.ops.ple import (
     ple_host_gather,
     ple_page_gather_pair,
@@ -1696,6 +1703,94 @@ def test_mtp_fc_hidden_reaches_the_gemm_registry_as_rows_of_streams(
         -2
     )
     torch.testing.assert_close(fused, expected.flatten(-2), atol=2**-6, rtol=2**-7)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the fused kernel is GPU-only"
+)
+@pytest.mark.parametrize("rows", [4, 16, 17])
+def test_mtp_decode_step_fuses_its_inputs_up_to_the_kernel_rows(monkeypatch, rows):
+    """A decode step of at most ``MTP_FUSE_INPUTS_MAX_ROWS`` rows (the first
+    step of 4 requests has 16) gets its fused input from the one-launch
+    kernel, a larger one from the layer chain. The transformer is a stand-in
+    that returns its input; the draft head, norms and linears are real."""
+    hidden_size, vocab = 512, 64
+    mapping = Mapping(rank=0, world_size=1)
+    config = PretrainedConfig(
+        hc_count=4,
+        hidden_size=hidden_size,
+        vocab_size=vocab,
+        rms_norm_eps=1e-6,
+        num_hidden_layers=1,
+        tie_word_embeddings=False,
+        draft_moe_quantization="none",
+    )
+    monkeypatch.setattr(qwen4_exp_nextn, "Qwen4ExpDraftModel", _EmbeddingOnlyDraft)
+    draft = qwen4_exp_nextn.Qwen4ExpForCausalLMNextN(config, mapping).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+
+    def randn(*shape, scale=1.0):
+        values = torch.randn(*shape, generator=generator, device="cuda") * scale
+        return values.to(torch.bfloat16)
+
+    with torch.no_grad():
+        for layer in (draft.fc_embedding, draft.fc_hidden):
+            layer.weight.copy_(randn(*layer.weight.shape, scale=0.05))
+        for norm in (draft.pre_fc_norm_embedding, draft.pre_fc_norm_hidden):
+            norm.weight.copy_(randn(*norm.weight.shape, scale=0.1))
+    draft.fuse_inputs_kernel = select_qwen4_exp_mtp_fuse_inputs_kernel(
+        MTP_FUSE_INPUTS_MAX_ROWS
+    )
+    assert draft.fuse_inputs_kernel is not None
+    ids = torch.randint(0, vocab, (rows,), generator=generator, device="cuda")
+    ids = ids.to(torch.int32)
+    captured = randn(rows, 4 * hidden_size, scale=3.0)
+    seen = []
+
+    def transformer_forward(input_ids, positions, ctx, *, input_embeds):
+        seen.append(input_embeds)
+        return input_embeds[:, :hidden_size], None
+
+    monkeypatch.setattr(draft.model, "forward", transformer_forward)
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=rows,
+        num_extends=0,
+        input_num_tokens=rows,
+        output_layout=None,
+        forward_mode=ForwardMode.DECODE,
+        all_decode_or_idle=True,
+        global_num_tokens=[rows],
+        global_bs=[rows],
+    )
+    draft(ctx, ids, torch.arange(rows, device="cuda"), captured_hidden_states=captured)
+
+    (fused,) = seen
+    chain = draft._fuse_inputs(draft.model.embed_tokens(ids), captured)
+    if rows > MTP_FUSE_INPUTS_MAX_ROWS:
+        assert torch.equal(fused, chain)
+        return
+    kernel_out = torch.empty_like(captured)
+    qwen4_exp_mtp_fuse_inputs(
+        draft.fuse_inputs_kernel,
+        ids,
+        draft.model.embed_tokens.weight,
+        captured,
+        draft.pre_fc_norm_embedding.weight,
+        draft.pre_fc_norm_hidden.weight,
+        draft.fc_embedding.weight,
+        draft.fc_hidden.weight,
+        draft.pre_fc_norm_embedding.variance_epsilon,
+        kernel_out,
+    )
+    assert torch.equal(fused, kernel_out)
+    # The kernel and the chain differ only in the linears' FP32 summation
+    # order: at most one BF16 step of the largest output.
+    step = 2**-8 * chain.float().abs().max().item()
+    torch.testing.assert_close(fused.float(), chain.float(), rtol=0, atol=step)
 
 
 @pytest.mark.parametrize("rank", range(8))
