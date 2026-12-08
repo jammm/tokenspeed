@@ -350,7 +350,12 @@ class InputBuffers:
         self._ngram_active_tokens = total_tokens
 
     def _record_padding_tails(self) -> PaddingTails:
-        """The buffers whose padding tails every step resets, in one launch."""
+        """The buffers whose padding tails every step resets, in one launch.
+
+        The record keeps one small device tensor (the buffers' addresses),
+        allocated here with the buffers: under the memory saver that is the
+        owner's named region, so it is released and restored with them.
+        """
         tails = PaddingTails(self.device)
         tails.add(self.input_ids_buf, TailLength.TOKENS, 1)
         tails.add(self.positions_buf, TailLength.TOKENS, 0)
